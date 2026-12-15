@@ -106,6 +106,8 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/api/state", get(state))
+        .route("/api/profile-search", get(profile_overview))
+        .route("/api/profile-search/{id}", post(search_now))
         .route("/api/models", get(models))
         .route("/api/profile-draft", post(draft))
         .route("/api/draft-models", post(draft_models))
@@ -244,12 +246,36 @@ async fn draft(State(a): State<App>, headers: HeaderMap, Json(req): Json<DraftRe
         })?;
     Ok(Json(json!(p)))
 }
-async fn state(State(a): State<App>) -> Output {
+async fn profile_overview(State(a): State<App>) -> Output {
+    let c = a.c.effective(&a.db).await?;
+    Ok(Json(scan::profiles::overview(&a.db, &c).await?))
+}
+async fn search_now(State(a): State<App>, Path(id): Path<String>) -> Output {
+    if !scan::profiles::request(&a.db, &a.c, &id).await? {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "Unknown profile or no enabled sources",
+        ));
+    }
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+struct CatalogFilter {
+    profile: Option<String>,
+}
+async fn state(
+    State(a): State<App>,
+    axum::extract::Query(filter): axum::extract::Query<CatalogFilter>,
+) -> Output {
     let db = &a.db;
     let c = a.c.effective(db).await?;
     let (total,today):(i64,i64)=sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE (first_seen AT TIME ZONE 'Europe/Moscow')::date = (now() AT TIME ZONE 'Europe/Moscow')::date) FROM projects").fetch_one(db).await?;
     let projects=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',p.id,'name',p.name,'url',p.url,'first_seen',p.first_seen,'last_seen',p.last_seen,'score',p.score-'reasons'-'checks'-'unknowns'-'evidence'-'nearest','matches',p.matches,'source',current_data->'source','data',(current_data->'data')-ARRAY['readme','embedding','dependencies','structure','files_reviewed','changelog','release_notes'],'watched',w.canonical IS NOT NULL)
- FROM projects p LEFT JOIN watchlist w USING(canonical) ORDER BY w.canonical IS NOT NULL DESC,p.last_seen DESC LIMIT 3000").fetch_all(db).await?;
+ FROM projects p LEFT JOIN watchlist w USING(canonical)
+ WHERE p.id IN (SELECT id FROM projects LEFT JOIN watchlist USING(canonical)
+ ORDER BY watchlist.canonical IS NOT NULL DESC,last_seen DESC,id DESC LIMIT 3000)
+ OR ($1::text IS NOT NULL AND p.matches @> ARRAY[$1::text])
+ ORDER BY w.canonical IS NOT NULL DESC,p.last_seen DESC,p.id DESC").bind(filter.profile).fetch_all(db).await?;
     let status =
         sqlx::query_scalar::<_, Value>("SELECT to_jsonb(s) FROM source_status s ORDER BY source")
             .fetch_all(db)
@@ -269,7 +295,7 @@ async fn state(State(a): State<App>) -> Output {
     .fetch_one(db)
     .await?;
     Ok(Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"projects":projects,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"profile_search":scan::profiles::overview(db,&c).await?,"projects":projects,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
     ))
 }
 async fn project(State(a): State<App>, Path(id): Path<i64>) -> Output {
@@ -322,6 +348,9 @@ async fn settings(State(a): State<App>, Json(o): Json<Options>) -> Output {
             .map_err(|_| Error(StatusCode::BAD_REQUEST, "Invalid preferences"))?;
     }
     let mut tx = a.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(190110347)")
+        .execute(&mut *tx)
+        .await?;
     if o.reset {
         sqlx::query("DELETE FROM settings WHERE key IN ('sources','profiles','preferences')")
             .execute(&mut *tx)
@@ -354,7 +383,7 @@ async fn settings(State(a): State<App>, Json(o): Json<Options>) -> Output {
         next.profiles = o.profiles;
         next.scanner.sources = o.sources;
     }
-    next.sync_in(&mut tx).await?;
+    scan::profiles::save(&mut tx, &next).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -376,7 +405,7 @@ async fn schedule(db: PgPool, c: Config) {
         let secs = effective.scanner.interval_minutes * 60;
         let slot = chrono::Utc::now().timestamp() / secs;
         let key = format!("periodic-{secs}-{slot}");
-        let recent=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM scan_runs WHERE started_at>now()-make_interval(secs=>$1) AND status IN ('ok','partial') AND run_key NOT LIKE 'inspect-%' AND processed>1)").bind(secs as f64).fetch_one(&db).await;
+        let recent=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM scan_runs WHERE started_at>now()-make_interval(secs=>$1) AND status IN ('ok','partial') AND run_key NOT LIKE 'inspect-%' AND run_key NOT LIKE 'profile-%' AND processed>1)").bind(secs as f64).fetch_one(&db).await;
         match recent {
             Ok(false) => {
                 if let Err(e) = scan::run(&db, &c, &key, None).await {
@@ -403,6 +432,13 @@ async fn shutdown() {
 pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     let addr = std::env::var("FORGEGLIMPSE_LISTEN").unwrap_or_else(|_| "127.0.0.1:17862".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(190110347)")
+        .execute(&mut *tx)
+        .await?;
+    store::rematch(&mut tx, &c.effective(&db).await?).await?;
+    tx.commit().await?;
+    let jobs = tokio::spawn(scan::profiles::worker(db.clone(), c.clone()));
     let scanner = tokio::spawn(schedule(db.clone(), c.clone()));
     let bot = c
         .telegram_ready()
@@ -411,6 +447,8 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     axum::serve(listener, router(db.clone(), c))
         .with_graceful_shutdown(shutdown())
         .await?;
+    jobs.abort();
+    let _ = jobs.await;
     scanner.abort();
     let _ = scanner.await;
     if let Some(bot) = bot {

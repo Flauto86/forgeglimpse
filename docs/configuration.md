@@ -29,6 +29,12 @@ A profile is a named set of search and matching rules. Up to 100 profiles can be
 - `["*"]` accepts all enabled sources. A narrower list such as `["github","gitlab"]` only considers those sources. A profile cannot turn on a disabled source.
 - The interval sets when a profile becomes due. Source quotas, scheduling and the per-scan query budget can delay the next request.
 
+Saving a profile updates current matches and scores without changing historical snapshots. Newly added or edited profiles with enabled sources get a targeted search in the background. **Search now** puts one saved profile in the same queue. A pending request survives a restart and repeated clicks reuse it. You can open a saved profile directly at `#projects/<profile-id>`.
+
+A targeted search uses up to six GitHub terms and up to three terms per other enabled source within the project limit. Some feeds only support local filtering of recent entries. Short platform aliases are supported for Avito, VK and MAX Messenger. Include `MAX messenger` to distinguish it from an unrelated use of `max`. Results are candidates based on metadata. Verify actual support in the project documentation.
+
+These searches share the collection lock with scheduled scans. They do not postpone the next general scan, trigger automatic model calls or send immediate Telegram alerts. A later scheduled digest may include matching projects. The next check shown is an estimate subject to per-source quotas and availability.
+
 See [four examples](../examples/profiles). JSON is for the browser. TOML examples can be combined in `config/profiles.toml`. Keep unique IDs. The app reads files at startup. Settings saved in the UI override the lists, mode and integration choices. Restore TOML defaults from Settings to discard those overrides.
 
 ## Optional connections

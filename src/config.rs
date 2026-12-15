@@ -7,6 +7,8 @@ use std::{
     env, fs,
 };
 
+mod terms;
+
 pub const SOURCES: &[&str] = &[
     "github",
     "gitlab",
@@ -158,37 +160,7 @@ impl Profile {
         } else if self.min_age > 0 {
             return false;
         }
-        let text = format!(
-            "{} {} {}",
-            r.name,
-            d["description"].as_str().unwrap_or_default(),
-            d["topics"]
-        )
-        .to_lowercase();
-        let contains = |s: &String| {
-            let word = s.to_lowercase();
-            text.match_indices(&word).any(|(i, _)| {
-                !text[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_alphanumeric)
-                    && !text[i + word.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_alphanumeric)
-            })
-        };
-        !self.exclude.iter().any(contains)
-            && (self
-                .keywords
-                .iter()
-                .chain(&self.synonyms)
-                .chain(&self.topics)
-                .any(contains)
-                || self
-                    .languages
-                    .iter()
-                    .any(|l| l.eq_ignore_ascii_case(d["language"].as_str().unwrap_or_default())))
+        terms::matches(self, r)
     }
 }
 

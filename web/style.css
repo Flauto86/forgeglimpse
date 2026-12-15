@@ -80,6 +80,7 @@ label input,label select,textarea {display:block;width:100%;color:var(--ink);fon
 .bar {padding:12px 18px;border-top:1px solid var(--line);font-size:14px}
 .bar select {border:0;color:var(--green);font-weight:600;padding:6px;min-height:32px;max-width:100%}
 .bar label {display:flex;align-items:center}
+.profile-progress {padding:10px 18px;border-top:1px solid var(--line);background:var(--light);overflow-wrap:anywhere}
 .scroll {overflow:auto;border-radius:inherit}
 table {border-collapse:collapse;text-align:left;width:100%;font-size:14px}
 th,td {padding:15px 14px;border-top:1px solid #e6ece9;vertical-align:middle}
@@ -145,8 +146,14 @@ details+details {margin-top:12px}
 .fields textarea {resize:vertical;min-height:70px}
 fieldset {border:1px solid var(--line);border-radius:8px;padding:14px;margin:18px 0}
 legend {font-weight:600;font-size:14px;padding:0 6px}
-.profiles {display:grid;gap:5px;max-height:680px;overflow:auto}
+.profiles {position:relative;display:grid;gap:5px;max-height:680px;overflow:auto}
 .profiles button {text-align:left;justify-content:flex-start;border-color:transparent;overflow-wrap:anywhere}
+.profiles button span {min-width:0}
+.profiles small {margin-left:auto;flex:none;padding:3px 7px}
+.profiles .active small {background:white;color:var(--green)}
+.profile-search {display:grid;gap:12px;margin-bottom:18px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--light)}
+.profile-search dl {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;font-size:14px}
+.profile-search p {margin:0}
 .wizard {max-width:800px;margin:24px auto}
 .wizard .panel {padding:clamp(18px,4vw,34px)}
 .wizard h2 {font-size:22px}
@@ -227,6 +234,8 @@ legend {font-weight:600;font-size:14px;padding:0 6px}
   .bar label {max-width:100%;flex-wrap:wrap}
   .bar select {padding-left:0}
   .fields {grid-template-columns:1fr}
+  .profile-search dl {grid-template-columns:1fr}
+  .profile-search button {flex:1 1 auto}
   .fields label input,.fields label textarea,select,input:not([type=checkbox]) {font-size:16px}
   .top {gap:6px}
   .top nav {gap:16px}

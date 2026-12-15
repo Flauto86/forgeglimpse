@@ -145,7 +145,7 @@ function show(message,error=false) {
 async function api(path,body,token="") {
   const longRequest=path==="ai/connect"||path==="ai/refresh";
   const options={signal:AbortSignal.timeout(path==="profile-draft"?16*60*1000:longRequest?120000:30000)};
-  if(body) Object.assign(options,{method:"POST",headers:{"Content-Type":"application/json","X-ForgeGlimpse":"1"},body:JSON.stringify(body)});
+  if(body!==undefined) Object.assign(options,{method:"POST",headers:{"Content-Type":"application/json","X-ForgeGlimpse":"1"},body:body===null?undefined:JSON.stringify(body)});
   if(token){options.headers.Authorization="Bearer "+token;options.redirect="error"}
   const r=await fetch("/api/"+path,options);
   if(!r.ok){
@@ -158,15 +158,22 @@ async function api(path,body,token="") {
 function failure(e) {
   main.replaceChildren(el("div","empty",el("p","bad",t("Could not load data. ","Не удалось получить данные. ")+e.message),button(t("Try again","Повторить"),()=>reload())));
 }
+function indexProjects(){
+  byId=new Map(state.projects.map(p=>[p.id,p]));
+  for(const id of selected) if(!byId.has(id))selected.delete(id);
+}
+function catalogPath(){
+  const id=/^#projects\/([A-Za-z0-9_-]+)$/.exec(location.hash)?.[1];
+  return id?"state?profile="+id:"state";
+}
 async function reload(expectedRevision) {
   refreshButton.disabled=true;
   try{
-    const next=await api("state");
+    const next=await api(catalogPath());
     if(expectedRevision!==undefined&&revision!==expectedRevision)return;
     state=next;
     document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · v"+state.version+" · AGPL-3.0";
-    byId=new Map(state.projects.map(p=>[p.id,p]));
-    for(const id of selected) if(!byId.has(id))selected.delete(id);
+    indexProjects();
     await render();
   }catch(e){if(expectedRevision===undefined||revision===expectedRevision)failure(e)}
   finally{refreshButton.disabled=false}
@@ -237,11 +244,20 @@ function compareLink() {
   return selected.size?link("#compare",t("Compare (","Сравнить (")+selected.size+")","btn active"):el("span","hint",t("Select projects to compare","Выберите проекты для сравнения"));
 }
 function list(watched) {
+  function overview(){
+    const run=state.runs[0];
+    return el("div","",title(watched?tabs.watch:t("Project overview","Обзор проектов"),run?el("div","meta",icon("clock"),t("Scan · ","Сканирование · ")+date(run.finished_at||run.started_at),status(run.status)):null),watched?null:summary());
+  }
+  let header=overview();
+  main.append(header);
   const run=state.runs[0];
-  main.append(title(watched?tabs.watch:t("Project overview","Обзор проектов"),run?el("div","meta",icon("clock"),t("Scan · ","Сканирование · ")+date(run.finished_at||run.started_at),status(run.status)):null));
-  if(!watched)main.append(summary());
-  const base=state.projects.filter(p=>!watched||p.watched);
-  if(!watched&&!base.length&&(!run||run.status==="running")){
+  let base=state.projects.filter(p=>!watched||p.watched);
+  const profileId=!watched&&/^#projects\/([A-Za-z0-9_-]+)$/.exec(location.hash)?.[1];
+  if(profileId&&!state.profiles.some(p=>p.id===profileId)){
+    main.append(empty(el("p","gap",t("Profile not found.","Профиль не найден.")),link("#projects",t("All projects","Все проекты"),"btn")));
+    return;
+  }
+  if(!watched&&!profileId&&!base.length&&(!run||run.status==="running")){
     const current=revision;
     main.append(empty(
       el("h2","",run?t("Scanning sources","Идёт проверка источников"):t("Waiting for the first scan","Ожидаем первое сканирование")),
@@ -257,14 +273,21 @@ function list(watched) {
   }
   const k=watched?"watch":"projects";
   const f=filters[k]??={sort:state.preferences.mode==="business"?"commercial":"score"};
+  if(profileId)f.profile=profileId;
   const controls=el("div","filters"),bar=el("div","row bar"),results=el("div");
-  const reset=()=>{filters[k]=null;page=0;render()};
+  function setProfilePath(id){
+    if(!watched)history.replaceState(null,"",id?"#projects/"+id:"#projects");
+  }
+  const reset=()=>{filters[k]=null;page=0;setProfilePath("");if(!watched&&state.total>3000)reload(revision);else render()};
   const search=input("search",f.q);search.placeholder=t("Name or description","Название или описание");
   search.oninput=()=>{f.q=search.value;page=0;refresh()};
   controls.append(el("label","searchbox",t("Search","Поиск"),el("span","search",icon("search"),search)));
   function choose(key,label,options,all) {
     const s=select(all?[["",all],...options]:options,f[key]??"");f[key]=s.value;
-    s.onchange=()=>{f[key]=s.value;page=0;refresh()};
+    s.onchange=()=>{f[key]=s.value;if(key==="profile"){
+      setProfilePath(s.value);
+      if(!watched&&state.total>3000){page=0;reload(revision);return}
+    }page=0;refresh()};
     return el("label","",label,s);
   }
   const choices=values=>unique(values).map(x=>[x,x]);
@@ -277,12 +300,21 @@ function list(watched) {
     choose("category",t("Category","Категория"),unique(base.map(p=>p.score.category)).map(c=>[c,categoryName(c)]),t("All categories","Все категории")),
     el("label","threshold",t("Min score","Оценка от"),threshold),button(t("Reset","Сбросить"),reset,"flat")
   );
+  const progress=el("div","profile-progress meta");
+  progress.setAttribute("role","status");
+  function drawProgress(){
+    const info=state.profile_search?.[f.profile];
+    progress.hidden=!info;
+    if(info)progress.replaceChildren(profileName(f.profile),searchBadge(info),
+      !watched&&state.total>state.projects.length?t("Total in catalog · ","Всего в каталоге · ")+num(info.count):"",searchHint(info));
+  }
   const comparison=el("div","",compareLink());comparison.id="comparison";
   const count=el("strong");
   bar.append(el("div","flex",count,comparison),choose("sort",t("Sort by","Сортировка"),[
     ["new",t("Newest first","Сначала новые")],["score",t("Score","По оценке")],["growth",t("7-day growth","По росту за 7 дней")],["novelty",t("Novelty","По новизне")],["commercial",t("Commercial potential","По потенциалу")],["stars",t("Stars","По звёздам")]
   ]));
   function refresh(){
+    drawProgress();
     const q=f.q?.trim().toLowerCase();
     const filtered=base.filter(p=>
       (!q||[p.name,p.data.description,...p.data.topics||[]].join(" ").toLowerCase().includes(q))&&
@@ -296,11 +328,14 @@ function list(watched) {
       return values[f.sort]??-Infinity;
     }
     filtered.sort((a,b)=>value(b)-value(a)||b.score.total-a.score.total||b.id-a.id);
-    count.textContent=t("Results · ","Найдено ")+num(filtered.length)+(state.total>state.projects.length&&!watched?t(" among "," среди ")+num(state.projects.length)+t(" recent and watched projects"," последних и отслеживаемых"):"");
+    count.textContent=t("Results · ","Найдено ")+num(filtered.length)+(state.total>state.projects.length&&!watched&&!f.profile?t(" among "," среди ")+num(state.projects.length)+t(" recent and watched projects"," последних и отслеживаемых"):"");
     const pages=Math.ceil(filtered.length/pageSize);
     page=Math.max(0,Math.min(page,pages-1));
     if(!filtered.length){
-      results.replaceChildren(empty(base.length?t("No matches","Нет совпадений"):watched?t("Use the bookmark icon to watch a project.","Добавьте проект в наблюдение с помощью значка закладки."):t("No results yet. Check your sources in Settings.","Результатов ещё нет. Проверьте состояние источников в настройках."),base.length?el("div","",button(t("Clear filters","Сбросить фильтры"),reset)):null));return;
+      const searching=f.profile&&searchPending(state.profile_search?.[f.profile]);
+      const message=searching?t("Searching. Results will appear automatically.","Идёт поиск. Результаты появятся автоматически."):
+        base.length?t("No matches","Нет совпадений"):watched?t("Use the bookmark icon to watch a project.","Добавьте проект в наблюдение с помощью значка закладки."):t("No results yet. Check your sources in Settings.","Результатов ещё нет. Проверьте состояние источников в настройках.");
+      results.replaceChildren(empty(message,base.length?el("div","",button(t("Clear filters","Сбросить фильтры"),reset)):null));return;
     }
     results.replaceChildren(table(["",t("Project","Проект"),t("Language","Язык"),t("Stars","Звёзды"),t("7-day growth","Рост за 7 дней"),t("Category","Категория"),t("Score","Оценка"),""],filtered.slice(page*pageSize,(page+1)*pageSize).map(projectRow),"list"));
     if(pages>1){
@@ -310,7 +345,17 @@ function list(watched) {
       results.append(el("div","row bar",el("span","hint",t("Page ","Страница ")+(page+1)+t(" of "," из ")+pages),el("div","flex",prev,next)));
     }
   }
-  refresh();main.append(el("section","panel",controls,bar,results));
+  refresh();main.append(el("section","panel",controls,progress,bar,results));
+  observeSearches(changed=>{
+    if(!changed){
+      if(f.profile&&!results.querySelector("table"))refresh();else drawProgress();
+      return;
+    }
+    const next=overview();
+    header.replaceWith(next);header=next;
+    base=state.projects.filter(p=>!watched||p.watched);
+    refresh();
+  });
 }
 
 function compare(){
@@ -1025,8 +1070,124 @@ function draftProfile(prefs,append){
   return {view,setDraft,disconnect:resetService,working:()=>provider.disabled};
 }
 
-function profileEditor(profiles,prefs,reserved=[]){
+let searchTimer,selectedProfileId;
+const searchPending=info=>info?.status==="queued"||info?.status==="running";
+function searchBadge(info){
+  switch(info.status){
+    case "queued":return badge(t("Queued","В очереди"),"info");
+    case "running":return badge(t("Searching…","Идёт поиск…"),"info");
+    case "idle":return badge(info.last_scan?t("Scheduled","По расписанию"):t("Waiting","Ожидает проверки"));
+    case "disabled":return badge(t("Paused","Приостановлено"),"warn");
+    default:return status(info.status);
+  }
+}
+function searchHint(info){
+  if(info.status==="disabled")return t("Enable at least one source used by this profile.","Включите хотя бы один источник из списка профиля.");
+  const sources=info.failed_sources?.map(srcName).join(", ");
+  const errors=info.errors?t(" Errors · "," Ошибок · ")+num(info.errors)+(sources?" ("+sources+")":""):"";
+  if(info.status==="failed")return t("Search failed. Try again later.","Поиск не удался. Повторите попытку позже.")+errors;
+  if(info.status==="partial")return t("Some requests failed. Try again later.","Часть запросов не удалась. Повторите поиск позже.")+errors;
+  return "";
+}
+// Refresh just the status and project data. Rebuilding the settings view would
+// discard unsaved profile fields, provider credentials and model selections.
+function observeSearches(draw){
+  const current=revision;
+  let version=0,offline=false;
+  function schedule(delay){
+    if(current!==revision)return;
+    const request=++version;
+    const stale=()=>current!==revision||request!==version;
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(async()=>{
+      if(stale())return;
+      try{
+        const info=await api("profile-search");
+        if(stale())return;
+        const changed=Object.entries(info).some(([id,value])=>{
+          const old=state.profile_search?.[id];
+          return old?.count!==value.count||old?.last_scan!==value.last_scan||searchPending(old)&&!searchPending(value);
+        });
+        const updated=changed||Object.entries(info).some(([id,v])=>v.status!==state.profile_search?.[id]?.status||v.next_scan!==state.profile_search?.[id]?.next_scan);
+        if(changed){
+          const {projects,profile_search,status,runs,total,today,watchlist}=await api(catalogPath());
+          if(stale())return;
+          Object.assign(state,{projects,profile_search,status,runs,total,today,watchlist});
+          indexProjects();
+        }else state.profile_search=info;
+        if(updated)draw(changed);
+        offline=false;
+      }catch{
+        if(stale())return;
+        if(!offline)show(t("Search status unavailable. Retrying automatically.","Статус поиска недоступен. Повторим запрос автоматически."),true);
+        offline=true;
+      }
+      schedule(offline?10000:Object.values(state.profile_search||{}).some(searchPending)?2500:30000);
+    },delay);
+  }
+  schedule(1000);
+  return ()=>schedule(0);
+}
+
+function profileEditor(profiles,prefs,reserved=[],enabled){
   const menu=el("div","profiles"),editor=el("div");
+  const stats=el("div","profile-search");
+  const summary=el("div","flex");
+  summary.setAttribute("role","status");
+  const dates=el("dl"),note=el("p","hint");
+  const pending=new Set();
+  let currentProfile;
+  const find=button([icon("search"),t("Search now","Искать сейчас")],async()=>{
+    const id=currentProfile.id;
+    pending.add(id);
+    drawSearches();
+    try{
+      await api("profile-search/"+encodeURIComponent(id),null);
+      if(!stats.isConnected)return;
+      if(state.profile_search[id])state.profile_search[id].status="queued";
+    }catch(e){
+      show(e.status===404?t("Profile not found. Refresh settings.","Профиль не найден. Обновите настройки."):
+        t("Could not start this search. Check enabled sources and try again.","Не удалось запустить поиск. Проверьте включённые источники и повторите попытку."),true);
+    }finally{
+      pending.delete(id);
+      if(stats.isConnected){drawSearches();poll()}
+    }
+  });
+  const results=button(t("Show projects","Показать проекты"),()=>{
+    location.hash="#projects/"+currentProfile.id;
+  },"flat");
+  stats.append(summary,dates,el("div","flex",find,results),note);
+  function drawSearches(){
+    if(!state.setup_complete||!currentProfile)return;
+    const saved=state.profiles.find(p=>p.id===currentProfile.id);
+    const info=saved&&state.profile_search?.[saved.id];
+    const edited=!saved||JSON.stringify(profileData(saved))!==JSON.stringify(profileData(currentProfile));
+    for(const [index,p] of profiles.entries()){
+      const count=menu.children[index].querySelector("small");
+      const entry=state.profile_search?.[p.id];
+      count.hidden=!Number.isFinite(entry?.count);
+      if(!count.hidden){
+        count.textContent=num(entry.count);
+        count.className=searchPending(entry)?"badge info":"badge";
+      }
+    }
+    dates.hidden=summary.hidden=find.hidden=results.hidden=!info;
+    const sourcesEdited=enabled&&(enabled.size!==state.sources.length||state.sources.some(k=>!enabled.has(k)));
+    if(info){
+      const stat=(name,value)=>el("div","",el("dt","",name),el("dd","",date(value)));
+      summary.replaceChildren(el("strong","",t("Matching projects · ","Найдено проектов · ")+num(info.count)),searchBadge(info));
+      dates.replaceChildren(stat(t("Last check","Последняя проверка"),info.last_scan),stat(t("Next check (estimated)","Следующая проверка, примерно"),info.next_scan));
+      find.disabled=edited||sourcesEdited||pending.has(saved.id)||searchPending(info)||info.status==="disabled";
+      results.disabled=edited;
+    }
+    if(edited)note.textContent=t("Save settings to check the catalog and start a search.","Сохраните настройки, чтобы проверить каталог и начать поиск.");
+    else if(sourcesEdited)note.textContent=t("Save your source selection before searching.","Перед поиском сохраните выбор источников.");
+    else if(!info)note.textContent=t("Search status unavailable. Refresh settings.","Статус поиска недоступен. Обновите настройки.");
+    else note.textContent=searchHint(info);
+    note.hidden=!note.textContent;
+  }
+  const poll=state.setup_complete?observeSearches(drawSearches):null;
+  editor.oninput=editor.onchange=drawSearches;
   const fields={id:t("Profile ID","Код профиля"),title:t("Name","Название"),keywords:t("Keywords","Ключевые слова"),synonyms:t("Synonyms","Синонимы"),topics:t("GitHub topics","Темы GitHub"),languages:t("Programming languages","Языки программирования"),exclude:t("Exclude","Исключения"),priority:t("Priority · 1–10","Приоритет · 1–10"),min_age:t("Min age in days","Возраст от, дней"),max_age:t("Max age in days","Возраст до, дней"),interval_minutes:t("Interval in minutes","Интервал, мин")};
   const hints={
     title:t("Give this search a short name, e.g. Sheet music.","Назовите тему, например «Нотные редакторы»."),
@@ -1042,9 +1203,24 @@ function profileEditor(profiles,prefs,reserved=[]){
     interval_minutes:t("360 minutes is 6 hours. The scan schedule and API limits also apply.","360 минут — 6 часов. Частота зависит и от расписания сбора и лимитов API.")
   };
   function edit(i){
-    menu.replaceChildren(...profiles.map((p,index)=>button(p.title||p.id||t("New profile","Новый профиль"),()=>edit(index),i===index?"active":"")));
+    menu.replaceChildren(...profiles.map((p,index)=>{
+      const label=el("span","",p.title||p.id||t("New profile","Новый профиль"));
+      const count=el("small");
+      count.setAttribute("aria-hidden","true");
+      count.hidden=true;
+      const item=button([label,count],()=>edit(index),i===index?"active":"");
+      item.setAttribute("aria-pressed",String(i===index));
+      return item;
+    }));
     editor.replaceChildren();
-    const p=profiles[i];
+    const p=currentProfile=profiles[i];
+    if(state.setup_complete)selectedProfileId=p?.id;
+    if(p)requestAnimationFrame(()=>{
+      const item=menu.children[i];
+      if(!item?.isConnected)return;
+      if(item.offsetTop<menu.scrollTop)menu.scrollTop=item.offsetTop;
+      else if(item.offsetTop+item.offsetHeight>menu.scrollTop+menu.clientHeight)menu.scrollTop=item.offsetTop+item.offsetHeight-menu.clientHeight;
+    });
     if(!p&&reserved.length)return;
     if(!p){editor.append(el("p","muted",t("Add a profile to search by topic.","Добавьте профиль для тематического поиска.")));return}
     const inputs=el("div","grid fields");
@@ -1061,7 +1237,8 @@ function profileEditor(profiles,prefs,reserved=[]){
       field.name=key;
       field.oninput=()=>{
         p[key]=isList?field.value.split(/[,\n]/).map(s=>s.trim()).filter(Boolean):ranges[key]?field.valueAsNumber:field.value.trim();
-        if(key==="title"||key==="id")menu.children[i].textContent=p.title||p.id||t("New profile","Новый профиль");
+        if(key==="title"||key==="id")menu.children[i].firstElementChild.textContent=p.title||p.id||t("New profile","Новый профиль");
+        if(key==="id"&&state.setup_complete)selectedProfileId=p.id;
       };
       const basic=key==="title"||key==="keywords";
       field.required=basic;
@@ -1086,6 +1263,7 @@ function profileEditor(profiles,prefs,reserved=[]){
     }
     draw();
     advanced.append(el("fieldset","",el("legend","",t("Profile sources","Источники профиля")),sourceOptions));
+    if(state.setup_complete){editor.append(stats);drawSearches()}
     editor.append(inputs,advanced,button(t("Remove profile","Убрать профиль"),()=>{
       if(!confirm(t("Remove this profile? Changes take effect after saving.","Убрать профиль из списка? Изменения вступят в силу после сохранения.")))return;
       dirty=true;profiles.splice(i,1);edit(Math.max(0,i-1));
@@ -1120,7 +1298,7 @@ function profileEditor(profiles,prefs,reserved=[]){
     }
     return true;
   }
-  edit(0);
+  edit(Math.max(0,profiles.findIndex(p=>p.id===selectedProfileId)));
   const drafts=draftProfile(prefs,append);
   const view=el("div","profile-form",
       el("p","hint",t("To create a profile manually, enter a name and keywords. All other settings are optional.","Для ручного создания достаточно названия и ключевых слов. Остальные настройки можно оставить как есть.")),
@@ -1128,7 +1306,7 @@ function profileEditor(profiles,prefs,reserved=[]){
       reserved.length?null:el("p","hint share",t("JSON includes profile names and search terms. Review them before sharing.","В JSON попадут названия профилей и поисковые фразы. Проверьте их перед публикацией.")),
       drafts.view,
       el("div","grid edit box",el("div","",menu),editor));
-  return {view,validate,setDraft:drafts.setDraft,disconnect:drafts.disconnect};
+  return {view,validate,drawSearches,setDraft:drafts.setDraft,disconnect:drafts.disconnect};
 }
 
 function settings(){
@@ -1137,7 +1315,8 @@ function settings(){
   const choices=sourceOptions(enabled,true);
   const prefs={...state.preferences};
   const controls=scanControls(prefs);
-  const form=profileEditor(profiles,prefs);
+  const form=profileEditor(profiles,prefs,[],enabled);
+  choices.onchange=form.drawSearches;
   const ai=aiConnections(form.setDraft);
   const validate=form.validate;
   const save=button(t("Save settings","Сохранить настройки"),()=>{
@@ -1159,6 +1338,7 @@ function settings(){
 async function render(){
   if(!state)return;
   clearTimeout(firstScanTimer);
+  clearTimeout(searchTimer);
   const rev=++revision;
   main.replaceChildren();
   main.oninput=null;
@@ -1191,6 +1371,10 @@ window.addEventListener("hashchange",()=>{
     history.replaceState(null,"","#settings");return;
   }
   dirty=unsavedModels=false;
+  if(location.hash.startsWith("#projects/")||location.hash==="#projects"){
+    filters.projects=null;
+    if(state.total>3000){page=0;window.scrollTo(0,0);reload(revision);return}
+  }
   page=0;
   window.scrollTo(0,0);render();
 });

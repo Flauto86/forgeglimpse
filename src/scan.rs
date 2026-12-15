@@ -1,3 +1,4 @@
+pub mod profiles;
 use crate::{
     config::{Config, Profile},
     http::Http,
@@ -42,9 +43,8 @@ async fn due(db: &PgPool, c: &Config, source: &str) -> Result<Vec<Profile>> {
 }
 fn profile_query(p: &Profile, limit: usize) -> Query {
     let mut terms: Vec<_> = p
-        .keywords
-        .iter()
-        .chain(&p.synonyms)
+        .search_terms()
+        .into_iter()
         .map(|t| format!("\"{t}\""))
         .collect();
     terms.extend(p.topics.iter().map(|s| format!("topic:{s}")));
@@ -201,6 +201,17 @@ pub async fn run(db: &PgPool, c: &Config, key: &str, only: Option<&str>) -> Resu
             .await?,
         "scan already running"
     );
+    let result = run_locked(db, c, key, only, None).await;
+    lock.commit().await?;
+    result
+}
+async fn run_locked(
+    db: &PgPool,
+    c: &Config,
+    key: &str,
+    only: Option<&str>,
+    target: Option<&Profile>,
+) -> Result<i64> {
     sqlx::query("UPDATE scan_runs SET status='interrupted',finished_at=now(),processed=(SELECT count(*) FROM project_snapshots WHERE run_id=scan_runs.id) WHERE status='running' AND run_key<>$1").bind(key).execute(db).await?;
     let (run,state):(i64,String)=sqlx::query_as("INSERT INTO scan_runs(run_key) VALUES($1) ON CONFLICT(run_key) DO UPDATE SET run_key=$1 RETURNING id,status").bind(key).fetch_one(db).await?;
     if matches!(state.as_str(), "ok" | "partial") {
@@ -210,7 +221,10 @@ pub async fn run(db: &PgPool, c: &Config, key: &str, only: Option<&str>) -> Resu
         .bind(run)
         .execute(db)
         .await?;
-    let result = collect(db, c, run, only).await;
+    let result = match target {
+        Some(p) => profiles::collect(db, c, run, p, key).await,
+        None => collect(db, c, run, only).await,
+    };
     let n = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM project_snapshots WHERE run_id=$1")
         .bind(run)
         .fetch_one(db)
@@ -219,7 +233,7 @@ pub async fn run(db: &PgPool, c: &Config, key: &str, only: Option<&str>) -> Resu
         .bind(run)
         .fetch_one(db)
         .await?;
-    let state = if result.is_err() || n == 0 && errors > 0 {
+    let state = if result.is_err() || target.is_none() && n == 0 && errors > 0 {
         "failed"
     } else if errors > 0 {
         "partial"
@@ -232,7 +246,6 @@ pub async fn run(db: &PgPool, c: &Config, key: &str, only: Option<&str>) -> Resu
         .bind(n as i32)
         .execute(db)
         .await?;
-    lock.commit().await?;
     tracing::info!(run, state, n, errors, "scan complete");
     result?;
     ensure!(state != "failed", "no results, see source_errors");
@@ -279,7 +292,11 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
                         queries.push((
                             Some(&p.id),
                             Query {
-                                term: p.keywords[0].clone(),
+                                term: {
+                                    let terms=p.search_terms();
+                                    let slot=Utc::now().timestamp() as usize/(60*p.interval_minutes as usize);
+                                    terms[slot%terms.len()].clone()
+                                },
                                 limit: quota,
                                 min_age: p.min_age,
                                 max_age: p.max_age,
@@ -346,6 +363,17 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
             raw.extend(rows?)
         }
     }
+    persist(db, c, run, raw, only, false).await
+}
+
+async fn persist(
+    db: &PgPool,
+    c: &Config,
+    run: i64,
+    raw: Vec<RawProject>,
+    only: Option<&str>,
+    targeted: bool,
+) -> Result<()> {
     let mut groups: BTreeMap<String, Vec<RawProject>> = BTreeMap::new();
     for r in raw {
         match store::canonical(&r.url) {
@@ -360,11 +388,15 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
         .collect();
     selected.sort_by(|a, b| b.cmp(a));
     let mut chosen = HashSet::new();
-    let routes = match crate::llm::vault::load(db).await {
-        Ok(v) => Some(v.routes),
-        Err(_) => {
-            error(db, run, "llm", "cannot unlock AI connections").await?;
-            None
+    let routes = if targeted {
+        None
+    } else {
+        match crate::llm::vault::load(db).await {
+            Ok(v) => Some(v.routes),
+            Err(_) => {
+                error(db, run, "llm", "cannot unlock AI connections").await?;
+                None
+            }
         }
     };
     if routes
@@ -402,7 +434,9 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
         let (id, _score, r) = store::record(db, c, run, rows, &peers)
             .await
             .context("save project")?;
-        crate::telegram::events(db, c, id, &r, &_score).await?;
+        if !targeted {
+            crate::telegram::events(db, c, id, &r, &_score).await?;
+        }
         if chosen.contains(key)
             && let Some(routes) = routes.as_ref()
             && let Err(e) = crate::llm::routed_analysis(db, &c.llm, id, &r, routes).await
@@ -410,7 +444,7 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
             error(db, run, "llm", &e.to_string()).await?
         }
     }
-    if only.is_none() && !groups.is_empty() {
+    if !targeted && only.is_none() && !groups.is_empty() {
         store::clusters(db).await?;
     }
     Ok(())

@@ -57,6 +57,8 @@ Use `docker compose ps` to check readiness or `docker compose logs --tail 60 app
 
 Choose **Add profile** in the wizard or Settings. Only the name and keywords are required. Try `Sheet music` and `musicxml, sheet music`. Under **Advanced settings**, you can edit the generated ID and add `optical music recognition` as a synonym and `course homework` as an exclusion. Save settings. Or use **Import JSON** with [starter.json](examples/profiles/starter.json). Matching IDs require confirmation. **Export JSON** includes all profile terms. Review them before sharing.
 
+Saving a new or edited profile immediately checks the full catalog and queues a search across its enabled sources. Those services receive search terms derived from your profile. Select a profile in Settings to see its match count, last check and estimated next check. **Show projects** opens the filtered results. **Search now** checks this profile again. Results update automatically, including partial results when a source is unavailable.
+
 ### AI connections
 
 Open **AI connections** during setup or in Settings. Choose **Continue with ChatGPT** to authorize this installation through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Eligible requests use your ChatGPT plan or credit balance. You can [manage usage](https://chatgpt.com/settings/usage) in ChatGPT. No installed Codex client is required. OpenRouter also supports browser sign-in. Alternatively, connect a local Ollama installation, supply an OpenAI, OpenRouter or Claude API key, or use a compatible public HTTPS endpoint.
