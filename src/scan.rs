@@ -360,10 +360,22 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
         .collect();
     selected.sort_by(|a, b| b.cmp(a));
     let mut chosen = HashSet::new();
-    if c.llm.enabled {
+    let routes = match crate::llm::vault::load(db).await {
+        Ok(v) => Some(v.routes),
+        Err(_) => {
+            error(db, run, "llm", "cannot unlock AI connections").await?;
+            None
+        }
+    };
+    if routes
+        .as_ref()
+        .is_some_and(|m| c.llm.enabled || m.contains_key("utility") || m.contains_key("commercial"))
+    {
         for (_, key) in selected.into_iter().take(c.llm.max_projects) {
             let r = &mut groups.get_mut(&key).unwrap()[0];
-            if let Err(e) = crate::llm::embedding(&c.llm, r).await {
+            if c.llm.enabled
+                && let Err(e) = crate::llm::embedding(&c.llm, r).await
+            {
                 error(db, run, "embedding", &e.to_string()).await?
             }
             chosen.insert(key);
@@ -392,7 +404,8 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
             .context("save project")?;
         crate::telegram::events(db, c, id, &r, &_score).await?;
         if chosen.contains(key)
-            && let Err(e) = crate::llm::analyze(db, &c.llm, id, &r).await
+            && let Some(routes) = routes.as_ref()
+            && let Err(e) = crate::llm::routed_analysis(db, &c.llm, id, &r, routes).await
         {
             error(db, run, "llm", &e.to_string()).await?
         }

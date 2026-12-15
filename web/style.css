@@ -246,3 +246,30 @@ legend {font-weight:600;font-size:14px;padding:0 6px}
   .logo {font-size:18px;gap:5px}
   .logo svg {width:29px}
 }
+
+.ai-start {margin-top:18px}
+.ai-connections {margin-top:12px;overflow-wrap:anywhere}
+.ai-connections [role=status]:not(:empty) {display:block;margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--light)}
+.ai-connections [inert] {opacity:.65}
+.ai-providers {display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));margin-top:14px}
+.ai-card {display:flex;align-items:flex-start;flex-direction:column;gap:10px;border:1px solid var(--line);padding:16px;border-radius:10px;min-width:0}
+.ai-card .row,.ai-key {width:100%}
+.ai-card>*,.ai-key>* {max-width:100%}
+.ai-card p {margin:0}
+.ai-card>.flex:last-child {margin-top:auto}
+.ai-login {background:#181818;color:white;border-color:#181818;border-radius:22px;padding:11px 20px}
+.ai-login:hover {background:#333;border-color:#333}
+.ai-key summary {font-size:14px}
+.ai-key[open]>*+*,.ai-tasks>.flex,.plan-usage {margin-top:10px}
+.ai-task {display:grid;grid-template-columns:minmax(140px,1fr) minmax(180px,1.2fr) minmax(160px,2fr);gap:8px 18px;align-items:center;padding:14px 0;border-bottom:1px solid var(--line)}
+.ai-task strong {font-size:14px}
+.ai-task .plan-usage {grid-column:2/-1;margin:0}
+.ai-tasks>p:last-of-type {margin-top:12px}
+.ai-welcome {max-width:min(400px,94vw);padding:24px;border:1px solid var(--line);color:var(--ink);border-radius:16px}
+.ai-welcome::backdrop {background:#17292566}
+.ai-welcome button {margin-top:18px}
+.draft .plan-usage,.draft .box {overflow-wrap:anywhere}
+@media(max-width:740px){
+  .ai-task {grid-template-columns:1fr}
+  .ai-task .plan-usage {grid-column:1}
+}

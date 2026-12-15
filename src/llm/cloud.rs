@@ -30,7 +30,7 @@ impl Provider {
         }
         match self {
             Self::OpenAI => {
-                ["gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4"]
+                ["gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o3", "o4"]
                     .iter()
                     .any(|s| id.starts_with(s))
                     && ![
@@ -71,6 +71,8 @@ impl Cloud {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))?;
         authorization.set_sensitive(true);
         let client = Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(100))
             .redirect(reqwest::redirect::Policy::none())

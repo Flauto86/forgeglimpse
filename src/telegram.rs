@@ -251,7 +251,19 @@ async fn digest(db: &PgPool, c: &Config) -> Result<()> {
         )
         .await?;
         if !out.is_empty() {
-            enqueue(db, &key, kind, &format!("{title}\n{out}")).await?
+            let intro = if kind == "daily" {
+                match crate::llm::tasks::daily(db, &c.llm, &out).await {
+                    Ok(Some(s)) => format!("Обзор ИИ · {s}\n\n"),
+                    Ok(None) => String::new(),
+                    Err(_) => {
+                        tracing::warn!("daily AI summary unavailable; preserving source list");
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            };
+            enqueue(db, &key, kind, &format!("{title}\n{intro}{out}")).await?
         }
     }
     Ok(())

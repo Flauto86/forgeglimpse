@@ -143,11 +143,16 @@ function show(message,error=false) {
   clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>notice.hidden=true,error?8000:3200);
 }
 async function api(path,body,token="") {
-  const options={signal:AbortSignal.timeout(path==="profile-draft"?16*60*1000:30000)};
+  const longRequest=path==="ai/connect"||path==="ai/refresh";
+  const options={signal:AbortSignal.timeout(path==="profile-draft"?16*60*1000:longRequest?120000:30000)};
   if(body) Object.assign(options,{method:"POST",headers:{"Content-Type":"application/json","X-ForgeGlimpse":"1"},body:JSON.stringify(body)});
   if(token){options.headers.Authorization="Bearer "+token;options.redirect="error"}
   const r=await fetch("/api/"+path,options);
-  if(!r.ok) throw Error(t("Error ","Ошибка ")+r.status+" · "+(await r.text()).slice(0,200));
+  if(!r.ok){
+    const message=t("Error ","Ошибка ")+r.status;
+    const detail=path.startsWith("ai/")||path==="profile-draft"?"":" · "+(await r.text()).slice(0,200);
+    throw Object.assign(Error(message+detail),{status:r.status});
+  }
   return r.json();
 }
 function failure(e) {
@@ -485,7 +490,7 @@ function scanControls(prefs){
     mode:el("div","mode",el("label","",t("Scan mode","Режим сканирования"),mode),hint),
     integrations:el("div","integrations",
       el("label","switch",llm,ollama),
-      el("p","hint",t("Optional. Project data goes to your local Ollama server.","Необязательно. Данные проектов передаются на ваш локальный сервер Ollama.")),
+      el("p","hint",t("Default for tasks without a model selected in AI connections.","Для задач без отдельной модели в разделе «ИИ-подключения».")),
       model.view,
       el("div","box",el("label","switch",tg,alerts),
         el("p","hint",state.telegram_ready?t("Uses the server’s configured chat.","Используется чат из настроек сервера."):
@@ -514,6 +519,7 @@ function wizard(){
   const interests=el("div","interests");
   const custom=[];
   const form=profileEditor(custom,prefs,state.profiles);
+  const ai=aiConnections(form.setDraft,true);
   const defaults=new Map([["Local AI","Локальный ИИ"],["Music technology","Музыкальные технологии"],["Self-hosting","Сервисы на своём сервере"]]);
   for(const p of state.profiles){
     const name=t(p.title,defaults.get(p.title)||p.title);
@@ -523,7 +529,8 @@ function wizard(){
   const steps=[
     panel(t("What interests you?","Что вам интересно?"),
       el("p","hint gap",t("Start with ready-made search profiles or clear all topics for global discovery only. Or add a new profile below.","Выберите готовые профили поиска или снимите все флажки для общего поиска. Свой профиль можно добавить ниже.")),
-      el("label","lang-field",t("Interface language","Язык интерфейса"),languageSelect),interests,form.view),
+      el("label","lang-field",t("Interface language","Язык интерфейса"),languageSelect),interests,
+      el("details","ai-start",el("summary","",aiLabel),ai.view),form.view),
     panel(t("How should we search?","Как искать проекты?"),controls.mode,
       el("h3","box",t("Sources","Источники")),
       el("p","hint",t("Choose at least one. These sources apply to all profiles.","Выберите хотя бы один источник. Этот список общий для всех профилей.")),sourceOptions(enabled)),
@@ -533,8 +540,8 @@ function wizard(){
   const count=badge("","info");
   const back=button(t("Back","Назад"),()=>{step--;draw()});
   const next=button("",()=>{
-    if(step===0&&!form.validate())return;
-    if(step===0)form.disconnect();
+    if(step===0&&(!ai.ready()||!form.validate()))return;
+    if(step===0){form.disconnect();ai.clearSecrets()}
     if(step===1&&!enabled.size){canSave(enabled,prefs);return}
     if(step<steps.length-1){step++;draw();return}
     if(!canSave(enabled,prefs))return;
@@ -620,6 +627,277 @@ function profileTransfer(profiles,edit,validate){
   return el("div","flex",picker,button(t("Import JSON","Импорт JSON"),()=>picker.click()),download);
 }
 
+const aiLabel=t("AI connections","ИИ-подключения");
+const aiNames={
+  chatgpt:"ChatGPT",openrouter:"OpenRouter",ollama:t("Ollama · local","Ollama · локально"),
+  openai:"OpenAI API",anthropic:"Claude · Anthropic",compatible:t("OpenAI-compatible API","Совместимый с OpenAI API")
+};
+const aiTasks={
+  draft:t("Profile draft","Черновик профиля"),utility:t("Project analysis","Анализ проектов"),
+  commercial:t("Commercial potential","Коммерческий потенциал"),digest:t("Daily Telegram digest","Ежедневный обзор в Telegram")
+};
+const useChatGPT=()=>el("div","flex hint plan-usage",t("Using ChatGPT plan","Используется тариф ChatGPT"),
+  link("https://chatgpt.com/settings/usage",t("Manage usage","Управление расходами и лимитами")));
+function welcomeChatGPT(){
+  const dialog=el("dialog","ai-welcome",
+    el("h2","",t("You’re using your ChatGPT plan","Вы используете тариф ChatGPT")),
+    el("p","",t("Eligible requests use your ChatGPT plan or credit balance. Review usage and adjust limits in ChatGPT settings.",
+      "Поддерживаемые запросы расходуют лимиты тарифа ChatGPT или кредиты. Проверить расход и изменить лимиты можно в настройках ChatGPT.")),
+    useChatGPT(),button(t("Got it","Понятно"),()=>dialog.close(),"primary"));
+  dialog.setAttribute("aria-label","ChatGPT");
+  dialog.onclose=()=>dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+// Keep this editor independent of unsaved searches, profile imports and scanner preferences.
+function aiConnections(onDraft,wizardMode=false){
+  const view=el("div","ai-connections");
+  const message=el("div","hint");
+  message.setAttribute("role","status");
+  const providers=el("div","ai-providers"),tasks=el("div","box ai-tasks");
+  const controls=el("div","",providers,tasks);
+  const info=el("p","hint",t(
+    "Optional. Connections and model choices are saved separately. Credentials are encrypted locally and excluded from profile exports. Sign in on the computer running ForgeGlimpse.",
+    "Подключения необязательны и сохраняются отдельно. Ключи шифруются на этом компьютере и не попадают в экспорт профилей. Входите на том же компьютере, где запущен ForgeGlimpse."));
+  view.append(info,message,controls);
+  view.oninput=e=>e.stopPropagation();
+  let data,edits={},working=false,changed=false;
+  const saved=provider=>data.connections.find(c=>c.provider===provider);
+  const changedMessage=t("Save model choices or discard them first.","Сначала сохраните выбор моделей или отмените изменения.");
+  function note(text,error=false){
+    message.className=error?"bad":"hint";
+    message.replaceChildren(text);
+    if(error)message.scrollIntoView({block:"nearest"});
+  }
+  function clearSecrets(){
+    for(const field of view.querySelectorAll('input[type="password"]'))field.value="";
+  }
+  async function load(){
+    data=await api("ai");
+    edits=structuredClone(data.routes);
+    if(!view.isConnected)return;
+    changed=false;
+    unsavedModels=false;
+    providers.replaceChildren(...Object.keys(aiNames).map(card));
+    drawTasks();
+    onDraft(data.routes.draft);
+  }
+  async function run(action,failure){
+    if(working)return;
+    working=true;controls.inert=true;
+    note(t("Please wait…","Подождите…"));
+    try{
+      const result=await action();
+      if(!view.isConnected)return;
+      await load();
+      note(result||"");
+      if(result&&view.isConnected&&message.getBoundingClientRect().bottom<0)show(t("AI connections updated.","ИИ-подключения обновлены."));
+    }catch{
+      note(failure,true);
+      message.append(" ",button(t("Reload connections","Обновить подключения"),refresh,"flat"));
+    }finally{
+      working=false;controls.inert=false;
+    }
+  }
+  function refresh(){
+    if(changed&&!confirm(t("Discard unsaved model choices?","Отменить несохранённый выбор моделей?")))return;
+    run(()=>Promise.resolve(""),t("Cannot load connections. Check the app and retry.","Не удалось загрузить подключения. Проверьте приложение и повторите попытку."));
+  }
+  function ready(){
+    if(working){show(t("Wait for the connection check to finish.","Дождитесь завершения проверки подключений."),true);return false}
+    if(changed){show(changedMessage,true);tasks.scrollIntoView({block:"nearest"});return false}
+    return true;
+  }
+  function update(op,provider,endpoint,token){
+    if(!ready())return;
+    const name=aiNames[provider];
+    if(op==="disconnect"&&!confirm(t("Disconnect ","Отключить ")+name+t(
+      "? Assigned tasks return to their defaults. This removes local credentials.",
+      "? Для назначенных задач вернутся исходные настройки. Локальные ключи будут удалены.")))return;
+    if(op==="forget"&&!confirm(t("Forget the saved ChatGPT registration on this computer?","Забыть сохранённую регистрацию ChatGPT на этом компьютере?")))return;
+    const success={
+      connect:t("Connected. Choose a model for each task below.","Подключено. Выберите модели для задач ниже."),
+      disconnect:t("Disconnected.","Подключение удалено."),
+      refresh:t("Model list updated.","Список моделей обновлён."),
+      forget:t("Registration removed. You can sign in with another account.","Регистрация удалена. Можно войти с другим аккаунтом.")
+    };
+    const failure=op==="connect"&&provider==="ollama"?t("Cannot reach Ollama. Start the local service, then retry.","Ollama недоступна. Запустите локальный сервис и повторите попытку."):
+      op==="connect"?t("Check the key, endpoint and model access. Try again.","Проверьте ключ, адрес и доступ к моделям. Повторите попытку."):
+      t("Operation failed. Check the connection and reload its status.","Операция не выполнена. Проверьте подключение и обновите статус.");
+    run(async()=>{
+      const response=await api("ai/"+op,{provider,endpoint},token);
+      clearSecrets();
+      if(op==="disconnect"&&provider==="chatgpt"&&response.remote_revoked===false)
+        return el("span","",t("Disconnected locally. Remote revocation was not confirmed. Review access in ","Отключено локально. Отзыв доступа на сервере не подтверждён. Проверьте доступ в "),link("https://chatgpt.com/settings/usage",t("ChatGPT settings","настройках ChatGPT")));
+      return op==="disconnect"&&provider==="openrouter"?
+        el("span","",success.disconnect+" ",link("https://openrouter.ai/settings/keys",t("Review or revoke the key on OpenRouter","Проверить или отозвать ключ в OpenRouter"))):
+        success[op];
+    },failure);
+  }
+  function login(provider){
+    if(!ready())return;
+    const tab=window.open("about:blank","_blank");
+    if(tab)tab.opener=null;
+    run(async()=>{
+      let opened=false;
+      try{
+        const {url,state}=await api("ai/login",{provider});
+        const target=new URL(url,location.origin);
+        const local=new URL(location.origin);local.hostname="127.0.0.1";
+        if((target.origin!==local.origin&&target.origin!==location.origin)||target.username||target.password||
+          !target.pathname.startsWith("/auth/start/")||!state)throw Error();
+        if(!view.isConnected)return;
+        const retry=el("a","",t("Open sign-in page","Открыть страницу входа"));
+        retry.href=target.href;retry.target="_blank";retry.rel="noopener noreferrer";
+        if(tab&&!tab.closed){tab.location.replace(target.href);opened=true}
+        const until=Date.now()+600000;
+        let cancel=false;
+        note(el("div","flex",t("Complete sign-in in the new tab.","Завершите вход в новой вкладке."),opened?null:retry,
+          button(t("Stop waiting","Перестать ждать"),()=>{cancel=true},"flat")));
+        while(Date.now()<until&&view.isConnected){
+          await new Promise(resolve=>setTimeout(resolve,2000));
+          if(!view.isConnected)return;
+          if(cancel)return el("div","flex",t("Stopped waiting.","Ожидание остановлено."),button(t("Reload connections","Обновить подключения"),refresh,"flat"));
+          const result=await api("ai/login/"+encodeURIComponent(state));
+          if(result.status==="pending")continue;
+          if(result.status!=="connected")throw Error();
+          if(result.welcome&&provider==="chatgpt"&&view.isConnected)welcomeChatGPT();
+          return t("Connected. Choose models below.","Подключено. Выберите модели ниже.");
+        }
+        throw Error();
+      }finally{if(!opened&&tab)tab.close()}
+    },t("Sign-in failed or expired. Check consent and network access, then try again.","Вход не удался или истекло время ожидания. Проверьте разрешения и сеть, затем повторите попытку."));
+  }
+  function keyForm(provider){
+    const endpoint=input("url","");
+    endpoint.placeholder="https://example.org/v1";
+    const key=input("password","");
+    key.maxLength=1024;key.autocomplete="off";key.spellcheck=false;
+    const connect=button(t("Connect and save","Подключить и сохранить"),()=>{
+      let url;
+      if(provider==="compatible"){
+        try{
+          const value=new URL(endpoint.value);
+          if(value.protocol!=="https:"||value.username||value.password||value.search||value.hash||!value.pathname.replace(/\/$/,"").endsWith("/v1"))throw Error();
+          url=value.href.replace(/\/$/,"");
+        }catch{show(t("Enter an HTTPS endpoint ending in /v1 without keys or query parameters.","Укажите HTTPS-адрес с окончанием /v1 без ключей и параметров."),true);endpoint.focus();return}
+      }
+      const token=key.value.trim();
+      if(!/^[!-~]+$/.test(token)){show(t("Check the API key.","Проверьте API-ключ."),true);key.focus();return}
+      if(url&&!confirm(t("Send this key and future requests to ","Отправлять ключ и последующие запросы на ")+url+"?"))return;
+      update("connect",provider,url,token);
+      key.value="";
+    });
+    return el("details","ai-key",el("summary","",t("Connect with API key","Подключить по API-ключу")),
+      provider==="compatible"?el("label","",t("Endpoint","Адрес API"),endpoint):null,
+      el("label","",t("API key","API-ключ"),key),connect);
+  }
+  function card(provider){
+    const connection=saved(provider);
+    const card=el("section","ai-card",el("div","row",el("h3","",aiNames[provider]),
+      connection?badge(t("Connected","Подключено"),"good"):null));
+    if(connection){
+      const n=connection.models.length;
+      card.append(el("p","hint",n?t("Models available · ","Доступно моделей · ")+n:
+        t("No compatible models. Check access and refresh.","Нет совместимых моделей. Проверьте доступ и обновите список.")));
+      if(provider==="compatible")card.append(el("p","hint",connection.endpoint));
+      if(provider==="chatgpt")card.append(useChatGPT());
+      card.append(el("div","flex",button(t("Refresh models","Обновить модели"),()=>update("refresh",provider)),
+        button(t("Disconnect","Отключить"),()=>update("disconnect",provider),"danger")));
+    }else if(provider==="chatgpt"){
+      const signIn=button(t("Continue with ChatGPT","Продолжить с ChatGPT"),()=>login(provider),"ai-login");
+      signIn.setAttribute("data-oai-siwc-button","");
+      card.append(el("p","hint",t("Eligible requests use your ChatGPT plan or credit balance.","Для поддерживаемых запросов используются лимиты тарифа ChatGPT или кредиты.")),signIn);
+      if(data.saved_chatgpt)card.append(button(t("Forget registration to switch accounts","Забыть регистрацию для смены аккаунта"),()=>update("forget",provider),"flat"));
+    }else if(provider==="ollama"){
+      card.append(el("p","hint",t("Discover installed models without an API key.","Поиск установленных моделей без API-ключа.")),
+        button(t("Find local models","Найти локальные модели"),()=>update("connect",provider)));
+    }else{
+      if(provider==="openrouter")card.append(button(t("Sign in to OpenRouter","Войти в OpenRouter"),()=>login(provider)));
+      card.append(keyForm(provider));
+    }
+    return card;
+  }
+  function drawTasks(){
+    const entries=data.connections.map(({provider})=>[provider,aiNames[provider]]);
+    tasks.replaceChildren(el("h3","",t("Models by task","Модели по задачам")));
+    if(!entries.length){
+      tasks.append(el("p","hint",t("Connect a provider to assign models. You can always create a profile manually.","Подключите сервис, чтобы назначить модели. Профиль всегда можно заполнить вручную.")));
+      return;
+    }
+    tasks.append(el("p","hint",t(
+      "Project and commercial analysis run automatically during scans up to the configured project limit. Each assignment overrides that task’s default model. Unassigned tasks keep the TOML and Ollama settings. The digest requires daily Telegram notifications.",
+      "Анализ проектов и коммерческого потенциала запускается автоматически при сборе в пределах лимита проектов. Выбранная модель заменяет исходную для этой задачи. Без назначения действуют настройки TOML и Ollama. Для обзора нужны ежедневные уведомления Telegram.")));
+    if(wizardMode)tasks.append(el("p","hint",t("Automatic scans start after you finish setup.","Автоматический сбор начнётся после завершения настройки.")));
+    const save=button(t("Save model choices","Сохранить выбор моделей"),saveRoutes,"primary");
+    const undo=button(t("Discard changes","Отменить выбор"),()=>{
+      edits=structuredClone(data.routes);unsavedModels=changed=false;drawTasks();
+    });
+    const updateButtons=()=>{save.disabled=undo.disabled=!changed};
+    for(const [task,label] of Object.entries(aiTasks)){
+      const provider=select([["",t("Default","По умолчанию")],...entries],edits[task]?.provider||"");
+      const model=select([],"");
+      const plan=useChatGPT();
+      function populate(selected){
+        const models=saved(provider.value)?.models||[];
+        const placeholder=!provider.value?"—":models.length?t("Select a model","Выберите модель"):t("No available models","Моделей нет");
+        model.replaceChildren(new Option(placeholder,""));
+        for(const name of models)model.add(new Option(saved(provider.value)?.labels?.[name]||name,name));
+        if(models.includes(selected))model.value=selected;
+        else if(selected)model.options[0].textContent=selected+t(" · unavailable"," · недоступна");
+        model.disabled=!models.length;
+        plan.hidden=provider.value!=="chatgpt";
+      }
+      function assign(){
+        if(provider.value)edits[task]={provider:provider.value,model:model.value};
+        else delete edits[task];
+        unsavedModels=changed=true;updateButtons();
+      }
+      provider.onchange=()=>{populate("");assign()};
+      model.onchange=assign;
+      populate(edits[task]?.model);
+      tasks.append(el("div","ai-task",el("strong","",label),
+        el("label","",t("Provider","Сервис"),provider),el("label","",t("Model","Модель"),model),plan));
+      provider.setAttribute("aria-label",label+t(" · provider"," · сервис"));
+      model.setAttribute("aria-label",label+t(" · model"," · модель"));
+    }
+    updateButtons();
+    tasks.append(el("p","hint",t("Cloud services may charge for requests or use plan credits. Review your choices before saving.",
+      "Облако может списывать деньги или расходовать лимиты подписки. Проверьте назначения перед сохранением.")),el("div","flex",save,undo));
+  }
+  function saveRoutes(){
+    const review=[];
+    let cloud=false,automatic=false;
+    for(const [task,label] of Object.entries(aiTasks)){
+      const choice=edits[task];
+      if(!choice)continue;
+      const {provider,model}=choice;
+      if(!model||!saved(provider)?.models.includes(model)){
+        show(label+t(" · choose an available model"," · выберите доступную модель"),true);return;
+      }
+      review.push(label+" → "+aiNames[provider]+" · "+model);
+      if(provider!=="ollama"){
+        cloud=true;
+        if(task!=="draft")automatic=true;
+      }
+    }
+    if(cloud){
+      const warning=automatic?t("The selected cloud services will receive project data automatically during scans or daily Telegram reports. Requests may use credits or incur charges.",
+        "Выбранные облачные сервисы будут автоматически получать данные проектов при сборе или для ежедневного обзора Telegram. Запросы расходуют лимиты или могут быть платными."):
+        t("You will confirm cloud drafts before sending. Charges or usage limits may apply.",
+          "Для отправки черновика в облако потребуется подтверждение. Возможны списания или расход лимитов.");
+      if(!confirm([warning,...review,t("Save these choices?","Сохранить этот выбор?")].join("\n\n")))return;
+    }
+    run(async()=>{
+      await api("ai/routes",{routes:edits,confirm_cloud:cloud});
+      return t("Model choices saved.","Выбор моделей сохранён.");
+    },t("Could not save models. Check connections and retry.","Не удалось сохранить выбор. Проверьте подключения и повторите попытку."));
+  }
+  refresh();
+  return {view,ready,clearSecrets};
+}
+
 function draftProfile(prefs,append){
   const description=el("textarea");
   description.rows=3;
@@ -631,7 +909,18 @@ function draftProfile(prefs,append){
   const key=input("password","");
   key.autocomplete="off";key.maxLength=1024;key.spellcheck=false;
   const list=select([],"");
-  let sessionKey="",model="";
+  let sessionKey="",model="",savedDraft;
+  function setDraft(route){
+    const old=provider.querySelector('[value="saved"]');
+    const auto=provider.value==="saved"||!provider.value;
+    old?.remove();
+    savedDraft=route;
+    if(route){
+      const title=t("Saved · ","Сохранено · ")+aiNames[route.provider]+" · "+route.model;
+      provider.add(new Option(title,"saved"),1);
+    }
+    if(auto&&!provider.disabled){provider.value=route?"saved":"";provider.onchange()}
+  }
   function reset(){
     sessionKey=key.value=model=status.textContent="";
     list.replaceChildren();
@@ -666,7 +955,13 @@ function draftProfile(prefs,append){
   provider.onchange=()=>{
     reset();
     if(!provider.value)return;
-    if(provider.value==="ollama"){
+    if(provider.value==="saved"){
+      model=savedDraft.model;
+      generate.disabled=!model;
+      const {provider:name}=savedDraft;
+      connection.append(el("strong","",aiNames[name]+" · "+model));
+      if(name==="chatgpt")connection.append(useChatGPT());
+    }else if(provider.value==="ollama"){
       const picker=modelPicker(prefs.model,value=>{if(connection.contains(picker.view)){model=value;generate.disabled=!value}});
       connection.append(picker.view);
       picker.load();
@@ -680,17 +975,22 @@ function draftProfile(prefs,append){
     if(!text||byteLength(text)>4096){show(t("Describe your interests in up to 4096 bytes.","Введите описание до 4096 байт."),true);description.focus();return}
     if(!model)return;
     const payload={description:text,model};
-    const cloud=provider.value!=="ollama";
+    const saved=provider.value==="saved";
+    const service=saved?savedDraft?.provider:provider.value;
+    if(!service)return;
+    const cloud=service!=="ollama";
     if(cloud){
-      if(!sessionKey)return;
-      const name=provider.selectedOptions[0].textContent;
-      if(!confirm(t("Send this description to ","Отправить описание в ")+name+" · "+model+t("? This request may cost money.","? Запрос может быть платным.")+"\n\n"+text))return;
-      Object.assign(payload,{provider:provider.value,confirm_cloud:true});
+      if(!saved&&!sessionKey)return;
+      if(!confirm(t("Send this description to ","Отправить описание в ")+aiNames[service]+" · "+model+
+        t("? Charges or plan limits may apply.","? Возможны списания или расход лимитов.")+"\n\n"+text))return;
+      payload.confirm_cloud=true;
+      if(!saved)payload.provider=service;
     }
+    if(saved)payload.connection=service;
     lock(true);
     status.textContent=cloud?t("Creating draft…","Создаём черновик…"):t("Waiting for Ollama. This may take several minutes.","Ожидаем ответ Ollama. Это может занять несколько минут.");
     try{
-      const draft=await api("profile-draft",payload,sessionKey);
+      const draft=await api("profile-draft",payload,saved?"":sessionKey);
       if(!generate.isConnected)return;
       if(!validProfile(draft))throw Error(invalidProfile);
       status.textContent="";
@@ -699,9 +999,16 @@ function draftProfile(prefs,append){
         description.value="";
         provider.value="";reset();view.open=false;
       }
-    }catch{
-      status.textContent=t("Draft failed. Check the model, quota and connection. Retry or create the profile manually.","Черновик не получен. Проверьте модель, лимиты и подключение. Повторите попытку или заполните профиль вручную.");
-    }finally{lock(false)}
+    }catch(error){
+      if(service==="chatgpt"&&error.status===429){
+        status.replaceChildren(t("ChatGPT usage limit reached. ","Лимит ChatGPT исчерпан. "),link("https://chatgpt.com/settings/usage",t("Manage usage","Управление расходами и лимитами"),"btn primary"));
+      }else if(error.status===401){
+        status.textContent=t("Reconnect your provider or create a profile manually.","Подключите сервис заново или заполните профиль вручную.");
+      }else status.textContent=t("Draft failed. Check the model, quota and connection. Retry or create the profile manually.","Черновик не получен. Проверьте модель, лимиты и подключение. Повторите попытку или заполните профиль вручную.");
+    }finally{
+      lock(false);
+      if(saved&&(!provider.value||!savedDraft||service!==savedDraft.provider||model!==savedDraft.model))setDraft(savedDraft);
+    }
   },"primary");
   generate.disabled=true;
   const view=el("details","box draft",
@@ -711,7 +1018,11 @@ function draftProfile(prefs,append){
     el("p","hint",t("Leave out passwords and private data. This does not turn on automatic AI analysis.","Не вводите пароли и личные данные. Автоматический ИИ-анализ проектов останется без изменений.")),
     status,el("div","flex",generate));
   view.oninput=e=>e.stopPropagation();
-  return view;
+  function resetService(){
+    provider.value=savedDraft?"saved":"";
+    provider.onchange();
+  }
+  return {view,setDraft,disconnect:resetService,working:()=>provider.disabled};
 }
 
 function profileEditor(profiles,prefs,reserved=[]){
@@ -795,7 +1106,7 @@ function profileEditor(profiles,prefs,reserved=[]){
     priority:5,min_age:0,max_age:730,interval_minutes:360,sources:["*"]
   }),"primary");
   function validate(){
-    if(drafts.querySelector("select").disabled){show(t("Wait for the request to finish.","Дождитесь завершения запроса."),true);return false}
+    if(drafts.working()){show(t("Wait for the request to finish.","Дождитесь завершения запроса."),true);return false}
     const ids=new Set(reserved.map(p=>p.id));
     for(const [i,p] of profiles.entries()){
       if(!validProfile(p)||ids.has(p.id)){
@@ -815,9 +1126,9 @@ function profileEditor(profiles,prefs,reserved=[]){
       el("p","hint",t("To create a profile manually, enter a name and keywords. All other settings are optional.","Для ручного создания достаточно названия и ключевых слов. Остальные настройки можно оставить как есть.")),
       el("div","row box",add,reserved.length?null:profileTransfer(profiles,edit,validate)),
       reserved.length?null:el("p","hint share",t("JSON includes profile names and search terms. Review them before sharing.","В JSON попадут названия профилей и поисковые фразы. Проверьте их перед публикацией.")),
-      drafts,
+      drafts.view,
       el("div","grid edit box",el("div","",menu),editor));
-  return {view,validate,disconnect:()=>{const service=drafts.querySelector("select");service.value="";service.onchange()}};
+  return {view,validate,setDraft:drafts.setDraft,disconnect:drafts.disconnect};
 }
 
 function settings(){
@@ -827,16 +1138,18 @@ function settings(){
   const prefs={...state.preferences};
   const controls=scanControls(prefs);
   const form=profileEditor(profiles,prefs);
+  const ai=aiConnections(form.setDraft);
   const validate=form.validate;
   const save=button(t("Save settings","Сохранить настройки"),()=>{
-    if(!canSave(enabled,prefs)||!validate())return;
+    if(!ai.ready()||!canSave(enabled,prefs)||!validate())return;
     change("settings",{profiles,sources:[...enabled],preferences:prefs},t("Settings saved","Настройки сохранены"),save);
   },"primary");
   const reset=button(t("Restore TOML defaults","Вернуть настройки из TOML"),()=>{
-    if(confirm(t("Replace these settings with TOML defaults?","Заменить текущие настройки значениями из файлов TOML?")))change("settings",{reset:true},t("Restored TOML defaults","Восстановлены настройки TOML"),reset);
+    if(ai.ready()&&confirm(t("Restore TOML defaults? AI connections and task choices are kept.","Вернуть настройки из TOML? ИИ-подключения и выбор моделей сохранятся.")))change("settings",{reset:true},t("Restored TOML defaults","Восстановлены настройки TOML"),reset);
   });
   main.append(title(tabs.settings,badge(state.overridden?t("Saved settings","Настройки из базы"):t("TOML defaults","Настройки из TOML"),"info")),
     panel(t("Scanning and integrations","Сканирование и интеграции"),el("div","grid box",controls.mode,controls.integrations)),
+    panel(aiLabel,ai.view),
     panel(t("Sources","Источники"),el("p","hint",t("Select sources to scan. Each source shows the status, time and result count of its latest scan.","Отмеченные источники участвуют в сканировании. Указаны статус, время и число результатов последней проверки.")),choices),
     panel(t("Profiles","Профили"),form.view),
     el("div","row panel actions",reset,save));
@@ -868,16 +1181,16 @@ async function render(){
     }
   }catch(e){if(rev===revision)failure(e)}
 }
-let dirty=false;
-window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=true}});
+let dirty=false,unsavedModels=false;
+window.addEventListener("beforeunload",e=>{if(dirty||unsavedModels){e.preventDefault();e.returnValue=true}});
 refreshButton.onclick=()=>{
-  if(!dirty||confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){dirty=false;reload()}
+  if((!dirty&&!unsavedModels)||confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){dirty=unsavedModels=false;reload()}
 };
 window.addEventListener("hashchange",()=>{
-  if(dirty&&!confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){
+  if((dirty||unsavedModels)&&!confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){
     history.replaceState(null,"","#settings");return;
   }
-  dirty=false;
+  dirty=unsavedModels=false;
   page=0;
   window.scrollTo(0,0);render();
 });

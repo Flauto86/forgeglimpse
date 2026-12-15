@@ -7,3 +7,5 @@
 /output/
 /.playwright-cli/
 *.dump
+forgeglimpse.key*
+/state/

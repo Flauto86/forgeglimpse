@@ -16,11 +16,15 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+mod connections;
+mod login;
+
 #[derive(Clone)]
 struct App {
     db: PgPool,
     c: Arc<Config>,
     drafts: Arc<tokio::sync::Semaphore>,
+    logins: Arc<login::Attempts>,
 }
 struct Error(StatusCode, &'static str);
 impl From<sqlx::Error> for Error {
@@ -107,12 +111,14 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/draft-models", post(draft_models))
         .route("/api/project/{id}", get(project))
         .route("/api/settings", post(settings))
+        .merge(connections::router())
         .route("/api/watch", post(watch))
         .layer(middleware::from_fn(guard))
         .with_state(App {
             db,
             c: Arc::new(c),
             drafts: Arc::new(tokio::sync::Semaphore::new(1)),
+            logins: Arc::default(),
         })
 }
 async fn health(State(a): State<App>) -> Output {
@@ -170,6 +176,7 @@ async fn draft_models(headers: HeaderMap, Json(req): Json<Connect>) -> Output {
 #[serde(deny_unknown_fields)]
 struct DraftRequest {
     provider: Option<CloudProvider>,
+    connection: Option<String>,
     #[serde(default)]
     confirm_cloud: bool,
     description: String,
@@ -190,6 +197,25 @@ async fn draft(State(a): State<App>, headers: HeaderMap, Json(req): Json<DraftRe
         .drafts
         .try_acquire()
         .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS, "A draft is already running"))?;
+    if let Some(provider) = req.connection {
+        if req.provider.is_some()
+            || headers.contains_key(header::AUTHORIZATION)
+            || (provider != "ollama" && !req.confirm_cloud)
+        {
+            return Err(Error(
+                StatusCode::BAD_REQUEST,
+                "Check saved connection or confirm cloud request",
+            ));
+        }
+        let route = crate::llm::vault::Route {
+            provider,
+            model: req.model,
+        };
+        let draft = crate::llm::tasks::profile(&a.db, &a.c.llm, route, &req.description)
+            .await
+            .map_err(connections::failure)?;
+        return Ok(Json(json!(draft)));
+    }
     if let Some(provider) = req.provider {
         if !req.confirm_cloud {
             return Err(Error(StatusCode::BAD_REQUEST, "Confirm cloud request"));

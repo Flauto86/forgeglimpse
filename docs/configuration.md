@@ -45,13 +45,30 @@ Copy `.env.example` to `.env` alongside the executable or Compose file. Keep `DA
 
 Telegram supports `/today`, `/week`, `/stats`, `/clusters`, `/profile ai`, `/search midi`, `/watch owner/repo`, `/unwatch owner/repo` and `/inspect owner/repo`. Set digest hours in `[telegram]` using Moscow time.
 
+### Saved AI connections
+
+Open **AI connections** in the wizard or Settings. Adding an account lists its models. Choose the model separately for each task under **Models by task**. Click **Save model choices** before leaving. These choices persist after restart. They are independent of profile import, export and restoring TOML defaults.
+
+| Connection | Setup and limitations |
+| --- | --- |
+| ChatGPT | Continue in your browser on the same machine, sign in and authorize eligible plan usage. The app uses its own registration, the account-specific model catalog and the [public Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference). A separate Codex installation is unnecessary. Review quotas in [ChatGPT settings](https://chatgpt.com/settings/usage). |
+| OpenRouter | Sign in using [OAuth with PKCE](https://openrouter.ai/docs/guides/overview/auth/oauth) or enter an existing API key. Disconnect removes the local key. Manage keys at [OpenRouter](https://openrouter.ai/settings/keys). |
+| Ollama | Select **Find local models** to query the installed catalog. Only use chat models that support JSON output. |
+| Claude | Enter your Anthropic API key. The model must support [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs). |
+| OpenAI API | Enter an API key for chat completions. Usage is billed to the API account. |
+| OpenAI-compatible | Enter a trusted public HTTPS API base on port 443 ending in `/v1`. Use a dedicated key. The service needs `GET /models` and `POST /chat/completions` with JSON Schema support. Private addresses and redirects are blocked. |
+
+Use one account per provider. To switch ChatGPT accounts, disconnect and forget the saved registration. Sign-in links expire after ten minutes and work once. Complete the browser flow on the computer running the service. If the catalog cannot be loaded, refresh models. Availability depends on the account and provider. Reconnect after revoked access. See [storage and backup](../SECURITY.md).
+
+**Project analysis** and **commercial potential** override their respective scan tasks. An explicit assignment enables that task even if the older general AI toggle is off. The limit is `llm.max_projects` projects per scan. A daily digest assignment adds a short introduction to the existing Telegram list when daily notifications are enabled. On failure, the original list still goes out. Cloud assignments require confirmation before saving. Future scans and digests may incur charges. Unassigned tasks follow the original configuration. The explicit `ollama-batch` command always remains local.
+
 ### Optional drafts
 
 The wizard and Settings both support manual entry without AI. **Add profile** requires only a name and keywords. Advanced options include an automatically assigned ID, editable search rules, priority, sources and scheduling.
 
-For a cloud draft, choose **Create from a description**, select OpenAI or OpenRouter, enter your own API key and click **Connect**. The app checks the provider and lists candidate models. Actual access, pricing and structured output support depend on the selected model and account. Review the confirmation before sending. A failed request leaves the description available for editing. There is no automatic provider fallback.
+For a saved draft, choose **Create from a description** and use the saved model. Confirm each cloud request. For a one-time cloud draft, select OpenAI or OpenRouter, enter your own API key and click **Connect**. The app checks the provider and lists candidate models. Actual access, pricing and structured output support depend on the selected model and account. Review the confirmation before sending. A failed request leaves the description available for editing. There is no automatic provider fallback.
 
-The draft key stays in browser memory while connected and passes through the local server for each request. Disconnect, change the provider or complete a draft to clear the connection. This never enables recurring cloud analysis. The draft feature does not use the server's analysis key.
+The one-time draft key stays in browser memory while connected and passes through the local server for each request. Disconnect, change the provider or complete a draft to clear the connection. This never enables recurring cloud analysis. The draft feature does not use the server's analysis key.
 
 See [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs/) and [OpenRouter structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs).
 

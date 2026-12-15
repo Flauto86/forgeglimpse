@@ -48,6 +48,7 @@ jobs:
           done
           port=$(docker port "$db" 5432/tcp | cut -d: -f2)
           export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:$port/postgres"
+          export FORGEGLIMPSE_STATE_DIR="$RUNNER_TEMP/forgeglimpse-state"
           cargo test --workspace --locked
 
   compose:
@@ -66,6 +67,10 @@ jobs:
       - name: Verify readiness and first-run state
         run: |
           curl -fsS http://127.0.0.1:17862/health | jq -e '.ok == true'
+          curl -fsS http://127.0.0.1:17862/api/ai | jq -e '.connections == [] and .routes == {}'
+          curl -fsS -H 'X-ForgeGlimpse: 1' -H 'Content-Type: application/json' \
+            -d '{"provider":"chatgpt"}' http://127.0.0.1:17862/api/ai/login \
+            | jq -e '.url | startswith("http://127.0.0.1:17862/auth/start/")'
           curl -fsS http://127.0.0.1:17862/api/state | jq -e '.setup_complete == false and .total == 0'
       - name: Print service status on failure
         if: failure()

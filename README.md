@@ -8,7 +8,7 @@
 
 - **Discover** projects across GitHub, GitLab, Hugging Face, crates.io, PyPI, npm, Docker Hub and Hacker News. Codeberg, Reddit and RSS are optional.
 - **Compare** projects, save a watchlist and inspect source links, growth, release activity, license information and risk signals.
-- **Customize** searches in your browser. English and Russian controls, four starter profiles, JSON import and export, optional drafts via Ollama, OpenAI or OpenRouter and Telegram digests.
+- **Customize** searches in your browser. English and Russian controls, four starter profiles, JSON import and export, optional local and cloud models and Telegram digests.
 
 ## Choose a launch method
 
@@ -47,7 +47,7 @@ docker compose up -d --build --wait
 
 Alternatively, extract the GitHub source ZIP and run the last command inside its directory. The first build downloads Rust dependencies and can take several minutes. No token, `.env`, AI model or separate database installation is needed. Compose generates a random password and keeps it in a dedicated volume.
 
-Use `docker compose ps` to check readiness or `docker compose logs --tail 60 app` for diagnostics. Stop with `docker compose stop` and resume with `docker compose start`. Preserve both `database` and `credentials` volumes. Removing volumes deletes local state. Back up before upgrading.
+Use `docker compose ps` to check readiness or `docker compose logs --tail 60 app` for diagnostics. Stop with `docker compose stop` and resume with `docker compose start`. Preserve the `database`, `credentials` and `ai_state` volumes. Removing volumes deletes local state. Back up before upgrading.
 
 ## First search
 
@@ -57,7 +57,13 @@ Use `docker compose ps` to check readiness or `docker compose logs --tail 60 app
 
 Choose **Add profile** in the wizard or Settings. Only the name and keywords are required. Try `Sheet music` and `musicxml, sheet music`. Under **Advanced settings**, you can edit the generated ID and add `optical music recognition` as a synonym and `course homework` as an exclusion. Save settings. Or use **Import JSON** with [starter.json](examples/profiles/starter.json). Matching IDs require confirmation. **Export JSON** includes all profile terms. Review them before sharing.
 
-For an optional draft, open **Create from a description**. Choose Ollama locally, or connect OpenAI or OpenRouter with your API key. Choose a model and confirm the description before sending it to the cloud. Charges may apply. Review the suggested fields before saving. The draft key is temporary and never included in profile exports. Automatic project analysis stays independent.
+### AI connections
+
+Open **AI connections** during setup or in Settings. Choose **Continue with ChatGPT** to authorize this installation through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Eligible requests use your ChatGPT plan or credit balance. You can [manage usage](https://chatgpt.com/settings/usage) in ChatGPT. No installed Codex client is required. OpenRouter also supports browser sign-in. Alternatively, connect a local Ollama installation, supply an OpenAI, OpenRouter or Claude API key, or use a compatible public HTTPS endpoint.
+
+Choose a provider and model for each task in **Models by task** and save those choices separately. Profile drafts ask before each cloud request. Once confirmed, project analysis, commercial analysis and daily Telegram summaries can send project information automatically and incur charges. Leave a task at its default to keep its previous behavior. See [connection details](docs/configuration.md) and [storage precautions](SECURITY.md).
+
+![Configuring the four tasks with a local model](docs/ai-en.png)
 
 Saved settings override the corresponding TOML defaults in PostgreSQL. **Restore TOML defaults** replaces those overrides. Restart after changing files. See [configuration](docs/configuration.md) for field meanings, optional integrations and batch analysis.
 
