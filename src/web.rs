@@ -6,7 +6,7 @@ use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -104,6 +104,7 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/state", get(state))
         .route("/api/models", get(models))
         .route("/api/profile-draft", post(draft))
+        .route("/api/draft-models", post(draft_models))
         .route("/api/project/{id}", get(project))
         .route("/api/settings", post(settings))
         .route("/api/watch", post(watch))
@@ -118,7 +119,7 @@ async fn health(State(a): State<App>) -> Output {
     sqlx::query("SELECT 1 FROM projects LIMIT 1")
         .execute(&a.db)
         .await?;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"version":env!("CARGO_PKG_VERSION")})))
 }
 async fn metrics(State(a): State<App>) -> std::result::Result<String, Error> {
     let (p,s,e,n):(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM projects),(SELECT count(*) FROM scan_runs),(SELECT count(*) FROM source_errors),(SELECT count(*) FROM notifications WHERE state IN ('uncertain','sending'))").fetch_one(&a.db).await?;
@@ -132,16 +133,81 @@ async fn models(State(a): State<App>) -> Output {
         .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "Local Ollama unavailable"))?;
     Ok(Json(json!({"models":models})))
 }
+use crate::llm::cloud::{Cloud, Provider as CloudProvider};
+
+fn cloud_session(
+    provider: CloudProvider,
+    headers: &HeaderMap,
+) -> std::result::Result<Cloud, Error> {
+    let key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(Error(StatusCode::UNAUTHORIZED, "API key required"))?;
+    Cloud::new(provider, key).map_err(|_| Error(StatusCode::BAD_REQUEST, "Invalid credentials"))
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connect {
+    provider: CloudProvider,
+}
+
+async fn draft_models(headers: HeaderMap, Json(req): Json<Connect>) -> Output {
+    let models = cloud_session(req.provider, &headers)?
+        .models()
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::BAD_GATEWAY,
+                "Provider unavailable or key rejected",
+            )
+        })?;
+    Ok(Json(json!({"models":models})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DraftRequest {
+    provider: Option<CloudProvider>,
+    #[serde(default)]
+    confirm_cloud: bool,
     description: String,
     model: String,
 }
-async fn draft(State(a): State<App>, Json(req): Json<DraftRequest>) -> Output {
+async fn draft(State(a): State<App>, headers: HeaderMap, Json(req): Json<DraftRequest>) -> Output {
+    if req.description.trim().is_empty()
+        || req.description.len() > 4096
+        || req.model.trim().is_empty()
+        || req.model.len() > 200
+    {
+        return Err(Error(
+            StatusCode::BAD_REQUEST,
+            "Check description and model",
+        ));
+    }
     let _permit = a
         .drafts
         .try_acquire()
         .map_err(|_| Error(StatusCode::TOO_MANY_REQUESTS, "A draft is already running"))?;
+    if let Some(provider) = req.provider {
+        if !req.confirm_cloud {
+            return Err(Error(StatusCode::BAD_REQUEST, "Confirm cloud request"));
+        }
+        let p = cloud_session(provider, &headers)?
+            .draft(&req.model, &req.description)
+            .await
+            .map_err(|_| {
+                Error(
+                    StatusCode::BAD_GATEWAY,
+                    "Cloud draft unavailable or invalid response",
+                )
+            })?;
+        return Ok(Json(json!(p)));
+    }
+    if req.confirm_cloud || headers.contains_key(header::AUTHORIZATION) {
+        return Err(Error(StatusCode::BAD_REQUEST, "Missing provider"));
+    }
     let p = crate::llm::draft(&a.c.llm, &req.model, &req.description)
         .await
         .map_err(|_| {
@@ -177,7 +243,7 @@ async fn state(State(a): State<App>) -> Output {
     .fetch_one(db)
     .await?;
     Ok(Json(
-        json!({"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"projects":projects,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"projects":projects,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
     ))
 }
 async fn project(State(a): State<App>, Path(id): Path<i64>) -> Output {

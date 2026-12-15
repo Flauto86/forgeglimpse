@@ -167,6 +167,17 @@ legend {font-weight:600;font-size:14px;padding:0 6px}
 .model select {width:100%;max-width:100%}
 .draft>p,.draft>label,.draft>.flex {margin-top:12px}
 .draft textarea {resize:vertical}
+.profile-form {margin-top:18px}
+.profile-form .draft {border:1px solid var(--line);border-radius:10px;padding:14px}
+.profile-form .draft .flex label {flex:1 1 200px}
+.profile-form .draft p {overflow-wrap:anywhere}
+.profile-form .edit details {margin-bottom:18px}
+.profile-form .edit .hint {line-height:1.45;font-weight:400}
+.wizard .edit {grid-template-columns:1fr}
+.wizard .edit:has(.profiles:empty) {display:none}
+.wizard .profiles {display:flex;flex-wrap:wrap}
+.wizard .grid.fields {grid-template-columns:1fr}
+.wizard .edit .fields textarea {min-height:56px}
 .actions {position:sticky;bottom:8px;padding:14px 20px;box-shadow:0 2px 16px #193f3410}
 .edit {scroll-margin-bottom:100px}
 .edit input,.edit textarea,.edit button {scroll-margin-bottom:110px}

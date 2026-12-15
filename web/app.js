@@ -142,9 +142,10 @@ function show(message,error=false) {
   notice.textContent=message;notice.hidden=false;
   clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>notice.hidden=true,error?8000:3200);
 }
-async function api(path,body) {
+async function api(path,body,token="") {
   const options={signal:AbortSignal.timeout(path==="profile-draft"?16*60*1000:30000)};
   if(body) Object.assign(options,{method:"POST",headers:{"Content-Type":"application/json","X-ForgeGlimpse":"1"},body:JSON.stringify(body)});
+  if(token){options.headers.Authorization="Bearer "+token;options.redirect="error"}
   const r=await fetch("/api/"+path,options);
   if(!r.ok) throw Error(t("Error ","Ошибка ")+r.status+" · "+(await r.text()).slice(0,200));
   return r.json();
@@ -158,6 +159,7 @@ async function reload(expectedRevision) {
     const next=await api("state");
     if(expectedRevision!==undefined&&revision!==expectedRevision)return;
     state=next;
+    document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · v"+state.version+" · AGPL-3.0";
     byId=new Map(state.projects.map(p=>[p.id,p]));
     for(const id of selected) if(!byId.has(id))selected.delete(id);
     await render();
@@ -510,6 +512,8 @@ function wizard(){
   const prefs={...state.preferences};
   const controls=scanControls(prefs);
   const interests=el("div","interests");
+  const custom=[];
+  const form=profileEditor(custom,prefs,state.profiles);
   const defaults=new Map([["Local AI","Локальный ИИ"],["Music technology","Музыкальные технологии"],["Self-hosting","Сервисы на своём сервере"]]);
   for(const p of state.profiles){
     const name=t(p.title,defaults.get(p.title)||p.title);
@@ -518,8 +522,8 @@ function wizard(){
   }
   const steps=[
     panel(t("What interests you?","Что вам интересно?"),
-      el("p","hint gap",t("Start with ready-made search profiles or clear all topics for global discovery only. You can create your own profiles in Settings.","Выберите готовые профили поиска или снимите все флажки для общего поиска. Свои профили можно создать в настройках.")),
-      el("label","lang-field",t("Interface language","Язык интерфейса"),languageSelect),interests),
+      el("p","hint gap",t("Start with ready-made search profiles or clear all topics for global discovery only. Or add a new profile below.","Выберите готовые профили поиска или снимите все флажки для общего поиска. Свой профиль можно добавить ниже.")),
+      el("label","lang-field",t("Interface language","Язык интерфейса"),languageSelect),interests,form.view),
     panel(t("How should we search?","Как искать проекты?"),controls.mode,
       el("h3","box",t("Sources","Источники")),
       el("p","hint",t("Choose at least one. These sources apply to all profiles.","Выберите хотя бы один источник. Этот список общий для всех профилей.")),sourceOptions(enabled)),
@@ -529,10 +533,12 @@ function wizard(){
   const count=badge("","info");
   const back=button(t("Back","Назад"),()=>{step--;draw()});
   const next=button("",()=>{
+    if(step===0&&!form.validate())return;
+    if(step===0)form.disconnect();
     if(step===1&&!enabled.size){canSave(enabled,prefs);return}
     if(step<steps.length-1){step++;draw();return}
     if(!canSave(enabled,prefs))return;
-    const profiles=state.profiles.filter(p=>selectedIds.has(p.id));
+    const profiles=state.profiles.filter(p=>selectedIds.has(p.id)).concat(custom);
     change("settings",{profiles,sources:[...enabled],preferences:prefs},t("Setup complete","Настройки сохранены"),next);
   },"primary");
   function draw(){
@@ -555,7 +561,7 @@ const profileLimit=t("You can have up to 100 profiles.","Можно добави
 
 function validProfile(p){
   return p&&typeof p.id==="string"&&/^[A-Za-z0-9_-]{1,50}$/.test(p.id)&&
-    typeof p.title==="string"&&p.title.trim()&&
+    typeof p.title==="string"&&p.title.trim()&&byteLength(p.title)<=256&&
     termKeys.every(k=>Array.isArray(p[k])&&p[k].every(s=>typeof s==="string"&&s.trim()&&byteLength(s)<=128&&!/["\n\r]/.test(s)))&&
     p.keywords.length&&Array.isArray(p.sources)&&p.sources.length&&
     p.sources.every(s=>s==="*"||state.available.includes(s))&&
@@ -619,72 +625,139 @@ function draftProfile(prefs,append){
   description.rows=3;
   description.maxLength=4096;
   description.placeholder=t("Find tools for recording music and editing MIDI files.","Ищу инструменты для записи музыки и редактирования MIDI.");
-  const status=el("span","hint");
+  const provider=select([["",t("Choose a provider","Выберите сервис")],["ollama",t("Ollama · local","Ollama · локально")],["openai","OpenAI"],["openrouter","OpenRouter"]],"");
+  const connection=el("div","box"),status=el("p","hint");
   status.setAttribute("role","status");
-  let model;
+  const key=input("password","");
+  key.autocomplete="off";key.maxLength=1024;key.spellcheck=false;
+  const list=select([],"");
+  let sessionKey="",model="";
+  function reset(){
+    sessionKey=key.value=model=status.textContent="";
+    list.replaceChildren();
+    connection.replaceChildren();
+    generate.disabled=true;
+  }
+  function lock(yes){
+    provider.disabled=connect.disabled=description.disabled=list.disabled=key.disabled=disconnect.disabled=yes;
+    for(const control of connection.querySelectorAll(".model select,.model button"))control.disabled=yes;
+    generate.disabled=yes||!model;
+  }
+  const connect=button(t("Connect","Подключить"),async()=>{
+    const token=key.value.trim();
+    if(!token||!/^[!-~]+$/.test(token)){key.focus();return}
+    lock(true);
+    status.textContent=t("Checking the key and loading models…","Проверяем ключ и загружаем модели…");
+    try{
+      const {models}=await api("draft-models",{provider:provider.value},token);
+      if(!connect.isConnected)return;
+      if(!models.length){status.textContent=t("No compatible models found. Try another provider.","Совместимых моделей нет. Выберите другой сервис.");return}
+      sessionKey=token;key.value="";
+      list.replaceChildren(new Option(t("Choose a model","Выберите модель"),""));
+      for(const name of models)list.add(new Option(name,name));
+      connection.replaceChildren(el("div","flex",el("label","",t("Cloud model","Облачная модель"),list),disconnect));
+      status.textContent=t("Connected. Only the description below will be sent for drafting. Charges may apply.","Подключено. Для черновика отправится только описание ниже. Запрос может быть платным.");
+    }catch{
+      status.textContent=t("Connection failed. Check the key, model access and network, then retry.","Не удалось подключиться. Проверьте ключ, доступ к моделям и сеть. Повторите попытку.");
+    }finally{lock(false)}
+  });
+  const disconnect=button(t("Disconnect","Отключить"),()=>{provider.value="";reset()});
+  list.onchange=()=>{model=list.value;generate.disabled=!model};
+  provider.onchange=()=>{
+    reset();
+    if(!provider.value)return;
+    if(provider.value==="ollama"){
+      const picker=modelPicker(prefs.model,value=>{if(connection.contains(picker.view)){model=value;generate.disabled=!value}});
+      connection.append(picker.view);
+      picker.load();
+    }else{
+      connection.append(el("p","hint",t("Use your own API key. It stays in memory while this editor is open. Connecting checks access without sending your description.","Введите свой API-ключ. Он остаётся в памяти на время работы с редактором. При подключении проверяется доступ, описание не отправляется.")),
+        el("div","flex box",el("label","",t("API key","API-ключ"),key),connect));
+    }
+  };
   const generate=button(t("Generate draft","Создать черновик"),async()=>{
     const text=description.value.trim();
     if(!text||byteLength(text)>4096){show(t("Describe your interests in up to 4096 bytes.","Введите описание до 4096 байт."),true);description.focus();return}
-    if(!model){show(t("Choose a model.","Выберите модель."),true);return}
-    generate.disabled=description.disabled=true;
-    status.textContent=t("Waiting for Ollama. This may take several minutes.","Ожидаем ответ Ollama. Это может занять несколько минут.");
+    if(!model)return;
+    const payload={description:text,model};
+    const cloud=provider.value!=="ollama";
+    if(cloud){
+      if(!sessionKey)return;
+      const name=provider.selectedOptions[0].textContent;
+      if(!confirm(t("Send this description to ","Отправить описание в ")+name+" · "+model+t("? This request may cost money.","? Запрос может быть платным.")+"\n\n"+text))return;
+      Object.assign(payload,{provider:provider.value,confirm_cloud:true});
+    }
+    lock(true);
+    status.textContent=cloud?t("Creating draft…","Создаём черновик…"):t("Waiting for Ollama. This may take several minutes.","Ожидаем ответ Ollama. Это может занять несколько минут.");
     try{
-      const draft=await api("profile-draft",{description:text,model});
+      const draft=await api("profile-draft",payload,sessionKey);
       if(!generate.isConnected)return;
       if(!validProfile(draft))throw Error(invalidProfile);
+      status.textContent="";
       if(append(profileData(draft))){
         show(t("Review the draft before saving.","Проверьте черновик перед сохранением."));
         description.value="";
-        view.open=false;
+        provider.value="";reset();view.open=false;
       }
-    }catch(e){
-      if(generate.isConnected)show(t("Could not create a draft. Retry or add a profile manually. ","Не удалось создать черновик. Повторите попытку или добавьте профиль вручную. ")+e.message,true);
-    }finally{
-      status.textContent="";generate.disabled=description.disabled=false;
-    }
+    }catch{
+      status.textContent=t("Draft failed. Check the model, quota and connection. Retry or create the profile manually.","Черновик не получен. Проверьте модель, лимиты и подключение. Повторите попытку или заполните профиль вручную.");
+    }finally{lock(false)}
   },"primary");
+  generate.disabled=true;
   const view=el("details","box draft",
-    el("summary","",t("Create a profile from a description with Ollama","Создать профиль по описанию через Ollama")),
-    el("p","hint",t("Your description is sent to the local model. Leave out credentials and personal data.","Описание получит локальная модель. Не указывайте пароли и личные данные.")),
-    el("label","",t("What should ForgeGlimpse look for?","Что должен искать ForgeGlimpse?"),description));
-  view.ontoggle=()=>{
-    if(!view.open||model!==undefined)return;
-    model=prefs.model;
-    const picker=modelPicker(model,value=>model=value);
-    view.append(picker.view,el("div","flex",generate,status));
-    picker.load();
-  };
+    el("summary","",t("Create from a description · AI optional","Создать по описанию с помощью ИИ")),
+    el("label","",t("Provider","Сервис"),provider),connection,
+    el("label","",t("What should ForgeGlimpse look for?","Что должен искать ForgeGlimpse?"),description),
+    el("p","hint",t("Leave out passwords and private data. This does not turn on automatic AI analysis.","Не вводите пароли и личные данные. Автоматический ИИ-анализ проектов останется без изменений.")),
+    status,el("div","flex",generate));
+  view.oninput=e=>e.stopPropagation();
   return view;
 }
 
-function settings(){
-  const profiles=structuredClone(state.profiles);
-  const enabled=new Set(state.sources);
-  const choices=sourceOptions(enabled,true);
-  const prefs={...state.preferences};
-  const controls=scanControls(prefs);
+function profileEditor(profiles,prefs,reserved=[]){
   const menu=el("div","profiles"),editor=el("div");
   const fields={id:t("Profile ID","Код профиля"),title:t("Name","Название"),keywords:t("Keywords","Ключевые слова"),synonyms:t("Synonyms","Синонимы"),topics:t("GitHub topics","Темы GitHub"),languages:t("Programming languages","Языки программирования"),exclude:t("Exclude","Исключения"),priority:t("Priority · 1–10","Приоритет · 1–10"),min_age:t("Min age in days","Возраст от, дней"),max_age:t("Max age in days","Возраст до, дней"),interval_minutes:t("Interval in minutes","Интервал, мин")};
+  const hints={
+    title:t("Give this search a short name, e.g. Sheet music.","Назовите тему, например «Нотные редакторы»."),
+    keywords:t("Enter phrases separated by commas. One match is enough. English often finds more projects.","Введите фразы через запятую. Достаточно одного совпадения. Английские слова часто дают больше результатов."),
+    id:t("Assigned automatically. Keep it unique. Letters A–Z, numbers, - and _ are allowed.","Заполняется автоматически. Допустимы латинские буквы, цифры, дефис и подчёркивание."),
+    synonyms:t("Alternative terms, e.g. score editor, notation software.","Другие названия темы, например score editor, notation software."),
+    topics:t("Repository tags, e.g. music-notation.","Метки репозиториев, например music-notation."),
+    languages:t("A language match is sufficient on its own, e.g. Rust.","Совпадение языка, например Rust, само по себе добавит проект в профиль."),
+    exclude:t("Skip results with these phrases even when they match. Example: homework.","Пропускать проекты с этими словами даже при совпадении. Например, homework."),
+    priority:t("Higher values add more weight to matching projects.","Чем выше значение, тем больше вклад профиля в рейтинг."),
+    min_age:t("Use 0 to include new projects and those of unknown age.","0 включает новые проекты и проекты с неизвестным возрастом."),
+    max_age:t("730 days covers the last two years.","730 дней — примерно два года с момента создания."),
+    interval_minutes:t("360 minutes is 6 hours. The scan schedule and API limits also apply.","360 минут — 6 часов. Частота зависит и от расписания сбора и лимитов API.")
+  };
   function edit(i){
     menu.replaceChildren(...profiles.map((p,index)=>button(p.title||p.id||t("New profile","Новый профиль"),()=>edit(index),i===index?"active":"")));
     editor.replaceChildren();
     const p=profiles[i];
+    if(!p&&reserved.length)return;
     if(!p){editor.append(el("p","muted",t("Add a profile to search by topic.","Добавьте профиль для тематического поиска.")));return}
     const inputs=el("div","grid fields");
+    const more=el("div","grid fields box");
+    const advanced=el("details","box",el("summary","",t("Advanced settings","Дополнительные настройки")),more);
     for(const [key,label] of Object.entries(fields)){
       const isList=Array.isArray(p[key]);
       const field=isList?el("textarea"):input(ranges[key]?"number":"text",p[key]);
       if(isList)field.value=p[key].join("\n");
       if(ranges[key])[field.min,field.max]=ranges[key];
       if(key==="id")field.maxLength=50;
-      if(key==="title")field.placeholder=t("e.g. Audio tools","Например, обработка звука");
-      if(key==="keywords")field.placeholder="audio, midi, synthesizer";
+      if(key==="title")field.placeholder=t("e.g. Sheet music","Например, нотные редакторы");
+      if(key==="keywords")field.placeholder="musicxml, sheet music";
       field.name=key;
       field.oninput=()=>{
         p[key]=isList?field.value.split(/[,\n]/).map(s=>s.trim()).filter(Boolean):ranges[key]?field.valueAsNumber:field.value.trim();
         if(key==="title"||key==="id")menu.children[i].textContent=p.title||p.id||t("New profile","Новый профиль");
       };
-      inputs.append(el("label","",label,field));
+      const basic=key==="title"||key==="keywords";
+      field.required=basic;
+      field.setAttribute("aria-label",label);
+      field.setAttribute("aria-describedby","hint-"+key);
+      const hint=el("span","hint",hints[key]);hint.id="hint-"+key;
+      (basic?inputs:more).append(el("label","",label,field,hint));
     }
     const selectedSources=new Set(p.sources);
     const sourceOptions=el("div","choices");
@@ -701,14 +774,15 @@ function settings(){
       }
     }
     draw();
-    editor.append(inputs,el("fieldset","",el("legend","",t("Profile sources","Источники профиля")),sourceOptions),button(t("Remove profile","Убрать профиль"),()=>{
+    advanced.append(el("fieldset","",el("legend","",t("Profile sources","Источники профиля")),sourceOptions));
+    editor.append(inputs,advanced,button(t("Remove profile","Убрать профиль"),()=>{
       if(!confirm(t("Remove this profile? Changes take effect after saving.","Убрать профиль из списка? Изменения вступят в силу после сохранения.")))return;
       dirty=true;profiles.splice(i,1);edit(Math.max(0,i-1));
     },"danger"));
   }
   function append(profile){
-    if(profiles.length>=100){show(profileLimit,true);return false}
-    profile.id=uniqueId(profiles,profile.id);
+    if(profiles.length+reserved.length>=100){show(profileLimit,true);return false}
+    profile.id=uniqueId([...reserved,...profiles],profile.id);
     profiles.push(profile);
     dirty=true;
     edit(profiles.length-1);
@@ -719,18 +793,41 @@ function settings(){
   const add=button(t("Add profile","Добавить профиль"),()=>append({
     id:"profile",title:"",keywords:[],synonyms:[],topics:[],languages:[],exclude:[],
     priority:5,min_age:0,max_age:730,interval_minutes:360,sources:["*"]
-  }),"active");
+  }),"primary");
   function validate(){
-    const ids=new Set();
+    if(drafts.querySelector("select").disabled){show(t("Wait for the request to finish.","Дождитесь завершения запроса."),true);return false}
+    const ids=new Set(reserved.map(p=>p.id));
     for(const [i,p] of profiles.entries()){
       if(!validProfile(p)||ids.has(p.id)){
         edit(i);editor.scrollIntoView();
-        show(invalidProfile,true);return false;
+        const missing=!p.title.trim()?"title":!p.keywords.length?"keywords":null;
+        if(!missing)editor.querySelector("details").open=true;
+        if(missing)editor.querySelector('[name="'+missing+'"]').focus();
+        show(missing?t("Enter a name and at least one keyword.","Укажите название и хотя бы одно ключевое слово."):invalidProfile,true);return false;
       }
       ids.add(p.id);
     }
     return true;
   }
+  edit(0);
+  const drafts=draftProfile(prefs,append);
+  const view=el("div","profile-form",
+      el("p","hint",t("To create a profile manually, enter a name and keywords. All other settings are optional.","Для ручного создания достаточно названия и ключевых слов. Остальные настройки можно оставить как есть.")),
+      el("div","row box",add,reserved.length?null:profileTransfer(profiles,edit,validate)),
+      reserved.length?null:el("p","hint share",t("JSON includes profile names and search terms. Review them before sharing.","В JSON попадут названия профилей и поисковые фразы. Проверьте их перед публикацией.")),
+      drafts,
+      el("div","grid edit box",el("div","",menu),editor));
+  return {view,validate,disconnect:()=>{const service=drafts.querySelector("select");service.value="";service.onchange()}};
+}
+
+function settings(){
+  const profiles=structuredClone(state.profiles);
+  const enabled=new Set(state.sources);
+  const choices=sourceOptions(enabled,true);
+  const prefs={...state.preferences};
+  const controls=scanControls(prefs);
+  const form=profileEditor(profiles,prefs);
+  const validate=form.validate;
   const save=button(t("Save settings","Сохранить настройки"),()=>{
     if(!canSave(enabled,prefs)||!validate())return;
     change("settings",{profiles,sources:[...enabled],preferences:prefs},t("Settings saved","Настройки сохранены"),save);
@@ -738,16 +835,10 @@ function settings(){
   const reset=button(t("Restore TOML defaults","Вернуть настройки из TOML"),()=>{
     if(confirm(t("Replace these settings with TOML defaults?","Заменить текущие настройки значениями из файлов TOML?")))change("settings",{reset:true},t("Restored TOML defaults","Восстановлены настройки TOML"),reset);
   });
-  edit(0);
   main.append(title(tabs.settings,badge(state.overridden?t("Saved settings","Настройки из базы"):t("TOML defaults","Настройки из TOML"),"info")),
     panel(t("Scanning and integrations","Сканирование и интеграции"),el("div","grid box",controls.mode,controls.integrations)),
     panel(t("Sources","Источники"),el("p","hint",t("Select sources to scan. Each source shows the status, time and result count of its latest scan.","Отмеченные источники участвуют в сканировании. Указаны статус, время и число результатов последней проверки.")),choices),
-    panel(t("Profiles","Профили"),
-      el("p","hint",t("Separate entries with commas or new lines. Without profiles, only global discovery runs.","Списки вводите через запятую или с новой строки. Без профилей работает только общий поиск.")),
-      el("div","row box",add,profileTransfer(profiles,edit,validate)),
-      el("p","hint share",t("JSON includes profile names and search terms. Review them before sharing.","В JSON попадут названия профилей и поисковые фразы. Проверьте их перед публикацией.")),
-      draftProfile(prefs,append),
-      el("div","grid edit box",el("div","",menu),editor)),
+    panel(t("Profiles","Профили"),form.view),
     el("div","row panel actions",reset,save));
   main.oninput=()=>{dirty=true};
   if(state.runs.length)main.append(panel(t("Recent scans","Последние сканирования"),el("div","history",table([t("Started","Начало"),t("Finished","Завершение"),t("Status","Статус"),t("Projects","Проектов")],state.runs.map(run=>el("tr","",el("td","",date(run.started_at)),el("td","",date(run.finished_at)),el("td","",status(run.status)),el("td","",num(run.processed))))))));

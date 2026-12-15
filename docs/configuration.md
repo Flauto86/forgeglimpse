@@ -45,6 +45,16 @@ Copy `.env.example` to `.env` alongside the executable or Compose file. Keep `DA
 
 Telegram supports `/today`, `/week`, `/stats`, `/clusters`, `/profile ai`, `/search midi`, `/watch owner/repo`, `/unwatch owner/repo` and `/inspect owner/repo`. Set digest hours in `[telegram]` using Moscow time.
 
+### Optional drafts
+
+The wizard and Settings both support manual entry without AI. **Add profile** requires only a name and keywords. Advanced options include an automatically assigned ID, editable search rules, priority, sources and scheduling.
+
+For a cloud draft, choose **Create from a description**, select OpenAI or OpenRouter, enter your own API key and click **Connect**. The app checks the provider and lists candidate models. Actual access, pricing and structured output support depend on the selected model and account. Review the confirmation before sending. A failed request leaves the description available for editing. There is no automatic provider fallback.
+
+The draft key stays in browser memory while connected and passes through the local server for each request. Disconnect, change the provider or complete a draft to clear the connection. This never enables recurring cloud analysis. The draft feature does not use the server's analysis key.
+
+See [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs/) and [OpenRouter structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs).
+
 Ollama profile drafting is independent of automatic analysis. Enter a short description, generate a draft, review its terms and save. If Docker cannot reach an Ollama instance bound to host loopback, try the native app. Keep Ollama private. Embeddings require a separate installed model specified in `llm.embedding_model`. Automatic analysis is disabled initially and limited to two projects per scan by default.
 
 ## Manual jobs

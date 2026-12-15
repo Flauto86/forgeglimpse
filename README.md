@@ -8,7 +8,7 @@
 
 - **Discover** projects across GitHub, GitLab, Hugging Face, crates.io, PyPI, npm, Docker Hub and Hacker News. Codeberg, Reddit and RSS are optional.
 - **Compare** projects, save a watchlist and inspect source links, growth, release activity, license information and risk signals.
-- **Customize** searches in your browser. English and Russian controls, four starter profiles, JSON import and export, optional local Ollama drafts and Telegram digests.
+- **Customize** searches in your browser. English and Russian controls, four starter profiles, JSON import and export, optional drafts via Ollama, OpenAI or OpenRouter and Telegram digests.
 
 ## Choose a launch method
 
@@ -55,7 +55,9 @@ Use `docker compose ps` to check readiness or `docker compose logs --tail 60 app
 2. Pick sources and a mode. Standard scans every six hours by default. Economy scans every twelve hours with a smaller sample. Research requests more details. Business prioritizes commercial potential in the list. Local AI enables Ollama analysis.
 3. Leave integrations disabled for your first scan. **Finish setup** starts the scheduler. Check the status panel for source errors. The first scan establishes a baseline. Growth needs later observations.
 
-In **Settings → Add profile**, try the name `Sheet music`, ID `notation` and keywords `musicxml, sheet music`. Add `optical music recognition` as a synonym and `course homework` as an exclusion. Save settings. Or use **Import JSON** with [starter.json](examples/profiles/starter.json). Matching IDs require confirmation. **Export JSON** includes all profile terms. Review them before sharing.
+Choose **Add profile** in the wizard or Settings. Only the name and keywords are required. Try `Sheet music` and `musicxml, sheet music`. Under **Advanced settings**, you can edit the generated ID and add `optical music recognition` as a synonym and `course homework` as an exclusion. Save settings. Or use **Import JSON** with [starter.json](examples/profiles/starter.json). Matching IDs require confirmation. **Export JSON** includes all profile terms. Review them before sharing.
+
+For an optional draft, open **Create from a description**. Choose Ollama locally, or connect OpenAI or OpenRouter with your API key. Choose a model and confirm the description before sending it to the cloud. Charges may apply. Review the suggested fields before saving. The draft key is temporary and never included in profile exports. Automatic project analysis stays independent.
 
 Saved settings override the corresponding TOML defaults in PostgreSQL. **Restore TOML defaults** replaces those overrides. Restart after changing files. See [configuration](docs/configuration.md) for field meanings, optional integrations and batch analysis.
 

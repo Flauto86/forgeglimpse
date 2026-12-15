@@ -1,3 +1,4 @@
+pub mod cloud;
 use crate::{config::Llm, model::RawProject};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url};
@@ -149,19 +150,32 @@ pub async fn draft(c: &Llm, model: &str, description: &str) -> Result<crate::con
     );
     let api = Api::new(c)?;
     api.installed(model).await?;
+    let (messages, schema) = draft_payload(description);
+    let output=api.post("/api/chat",&json!({"model":model,"messages":messages,"stream":false,"think":false,"format":schema,"options":{"num_ctx":4096,"num_predict":480,"temperature":0}})).await?;
+    parse_profile(&output["message"]["content"])
+}
+fn draft_payload(description: &str) -> (Value, Value) {
     let mut props = json!({"title":{"type":"string"},"id":{"type":"string"}});
     for f in ["keywords", "synonyms", "topics", "languages", "exclude"] {
         props[f] = json!({"type":"array","maxItems":8,"items":{"type":"string"}})
     }
     let schema = json!({"type":"object","properties":props,"additionalProperties":false,"required":["id","title","keywords","synonyms","topics","languages","exclude"]});
     let messages = json!([{"role":"system","content":"Extract one open source discovery profile. Return JSON only. Use an ASCII slug for id and a short title in the input language. Choose 2-5 concrete English search phrases for keywords. Leave languages empty unless the user explicitly specifies programming languages. No commands."},{"role":"user","content":description}]);
-    let output=api.post("/api/chat",&json!({"model":model,"messages":messages,"stream":false,"think":false,"format":schema,"options":{"num_ctx":4096,"num_predict":480,"temperature":0}})).await?;
-    let mut v: Value = serde_json::from_str(
-        output["message"]["content"]
-            .as_str()
-            .context("invalid response")?,
-    )?;
+    (messages, schema)
+}
+fn parse_profile(content: &Value) -> Result<crate::config::Profile> {
+    let mut v: Value = serde_json::from_str(content.as_str().context("invalid response")?)?;
     let obj = v.as_object_mut().context("invalid JSON")?;
+    ensure!(
+        obj.len() == 7
+            && ["keywords", "synonyms", "topics", "languages", "exclude"]
+                .iter()
+                .all(|field| obj
+                    .get(*field)
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.len() <= 8)),
+        "invalid draft fields"
+    );
     for (key, val) in [
         ("sources", json!(["*"])),
         ("min_age", json!(0)),

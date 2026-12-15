@@ -28,6 +28,32 @@ async fn web_settings(db: PgPool) -> anyhow::Result<()> {
             .status(),
         403
     );
+    for (payload, code) in [
+        (
+            json!({"model":"example","provider":"openai","description":"notation"}),
+            400,
+        ),
+        (
+            json!({"model":"example","provider":"openrouter","confirm_cloud":true,"description":"notation"}),
+            401,
+        ),
+        (
+            json!({"model":"example","provider":"unknown","confirm_cloud":true,"description":"notation"}),
+            422,
+        ),
+        (
+            json!({"model":"example","confirm_cloud":true,"description":"notation"}),
+            400,
+        ),
+    ] {
+        let res = http
+            .post(format!("{base}/api/profile-draft"))
+            .header("X-ForgeGlimpse", "1")
+            .json(&payload)
+            .send()
+            .await?;
+        assert_eq!(res.status(), code);
+    }
     let first = http
         .get(&state)
         .send()
