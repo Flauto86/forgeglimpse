@@ -1,0 +1,79 @@
+name: forgeglimpse
+x-runtime: &runtime
+  build: .
+  volumes:
+    - ./config:/app/config:ro
+    - credentials:/run/forgeglimpse:ro
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  depends_on:
+    postgres:
+      condition: service_healthy
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  read_only: true
+  stop_grace_period: 40s
+x-local: &local
+  POSTGRES_PASSWORD_FILE: /run/forgeglimpse/password
+  OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: forgeglimpse
+      POSTGRES_USER: forgeglimpse
+      POSTGRES_PASSWORD_FILE: /run/forgeglimpse/password
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        set -eu
+        if [ ! -s /run/forgeglimpse/password ]; then
+          if [ -s /var/lib/postgresql/data/PG_VERSION ]; then
+            echo 'Missing credentials volume for an existing database' >&2
+            exit 1
+          fi
+          umask 077
+          od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > /run/forgeglimpse/new
+          test "$$(wc -c < /run/forgeglimpse/new)" -eq 64
+          chmod 444 /run/forgeglimpse/new
+          mv /run/forgeglimpse/new /run/forgeglimpse/password
+        fi
+        exec docker-entrypoint.sh postgres
+    volumes:
+      - database:/var/lib/postgresql/data
+      - credentials:/run/forgeglimpse
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -h 127.0.0.1 -U forgeglimpse -d forgeglimpse"]
+      interval: 4s
+      timeout: 4s
+      retries: 15
+    restart: unless-stopped
+  app:
+    <<: *runtime
+    ports:
+      - "127.0.0.1:17862:8080"
+    environment:
+      <<: *local
+      FORGEGLIMPSE_LISTEN: 0.0.0.0:8080
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      REDDIT_TOKEN: ${REDDIT_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    tmpfs: ["/tmp:size=32m,noexec,nosuid"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","/app/forgeglimpse","health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  ollama-batch:
+    <<: *runtime
+    profiles: ["batch"]
+    command: ["ollama-batch", "${FORGEGLIMPSE_BATCH:-catalog}"]
+    environment: *local
+    restart: on-failure
+volumes:
+  database:
+  credentials:

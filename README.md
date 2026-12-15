@@ -1,0 +1,66 @@
+# ForgeGlimpse
+
+[Русская версия](README.ru.md) · [Download the beta](https://github.com/Flauto86/forgeglimpse/releases) · [Profile examples](examples/profiles) · [AGPL-3.0-only](LICENSE)
+
+**Find emerging open-source projects and see what changed since your last scan.** ForgeGlimpse collects public activity, tracks snapshots in your own PostgreSQL database and explains its rankings. Follow an interest like music notation while keeping a separate view of discoveries outside your keywords.
+
+![ForgeGlimpse setup with four starter profiles](docs/setup.png)
+
+- **Discover** projects across GitHub, GitLab, Hugging Face, crates.io, PyPI, npm, Docker Hub and Hacker News. Codeberg, Reddit and RSS are optional.
+- **Compare** projects, save a watchlist and inspect source links, growth, release activity, license information and risk signals.
+- **Customize** searches in your browser. English and Russian controls, four starter profiles, JSON import and export, optional local Ollama drafts and Telegram digests.
+
+## Choose a launch method
+
+| Method | What you need |
+| --- | --- |
+| [Native application](#native-application) | A release archive and a PostgreSQL database. No Docker or Rust needed. |
+| [Docker Compose](#docker-compose) | Docker with Compose v2. Includes PostgreSQL and builds the app from source. |
+
+Both open at **[127.0.0.1:17862](http://127.0.0.1:17862)**. Use one installation at a time on this port. This is a single-user local app with no login. Keep it on loopback.
+
+### Native application
+
+1. Download and extract the [release](https://github.com/Flauto86/forgeglimpse/releases) for Windows x64, Linux x64 (GNU) or Apple silicon. Keep `config/` next to the executable. The archives are unsigned. Compare the archive's SHA-256 with `SHA256SUMS`.
+2. Use a dedicated database on PostgreSQL 16. If needed, run these commands as a PostgreSQL administrator. Save the password you set.
+
+```sh
+createuser --pwprompt forgeglimpse
+createdb --owner=forgeglimpse forgeglimpse
+```
+
+3. In the extracted directory, create a plain-text `.env` with the line below. Replace `YOUR_PASSWORD` with the URL-encoded password. The app applies migrations on startup.
+
+```dotenv
+DATABASE_URL=postgres://forgeglimpse:YOUR_PASSWORD@127.0.0.1:5432/forgeglimpse
+```
+
+4. From that directory run `.\forgeglimpse.exe serve` in PowerShell or `./forgeglimpse serve` in a Unix terminal. Open the local address above. Keep the terminal running during monitoring. Stop with Ctrl+C.
+
+### Docker Compose
+
+```sh
+git clone https://github.com/Flauto86/forgeglimpse.git
+cd forgeglimpse
+docker compose up -d --build --wait
+```
+
+Alternatively, extract the GitHub source ZIP and run the last command inside its directory. The first build downloads Rust dependencies and can take several minutes. No token, `.env`, AI model or separate database installation is needed. Compose generates a random password and keeps it in a dedicated volume.
+
+Use `docker compose ps` to check readiness or `docker compose logs --tail 60 app` for diagnostics. Stop with `docker compose stop` and resume with `docker compose start`. Preserve both `database` and `credentials` volumes. Removing volumes deletes local state. Back up before upgrading.
+
+## First search
+
+1. Choose your language and interests. Clear all interests for global discovery only.
+2. Pick sources and a mode. Standard scans every six hours by default. Economy scans every twelve hours with a smaller sample. Research requests more details. Business prioritizes commercial potential in the list. Local AI enables Ollama analysis.
+3. Leave integrations disabled for your first scan. **Finish setup** starts the scheduler. Check the status panel for source errors. The first scan establishes a baseline. Growth needs later observations.
+
+In **Settings → Add profile**, try the name `Sheet music`, ID `notation` and keywords `musicxml, sheet music`. Add `optical music recognition` as a synonym and `course homework` as an exclusion. Save settings. Or use **Import JSON** with [starter.json](examples/profiles/starter.json). Matching IDs require confirmation. **Export JSON** includes all profile terms. Review them before sharing.
+
+Saved settings override the corresponding TOML defaults in PostgreSQL. **Restore TOML defaults** replaces those overrides. Restart after changing files. See [configuration](docs/configuration.md) for field meanings, optional integrations and batch analysis.
+
+## What to expect in the beta
+
+Searches sample public APIs. Quotas, outages, renamed projects and missing metadata can affect coverage. Duplicate detection uses canonical links. Scores combine observed activity, quality, profile relevance and other signals. Inspect the underlying evidence before adopting a project. A risk flag alone cannot determine whether code is safe. Some server-generated explanations, AI reports and Telegram messages are in Russian. Date boundaries for digests use Europe/Moscow.
+
+See [architecture and scoring (Russian)](ARCHITECTURE.md), [security and privacy](SECURITY.md) and [development](CONTRIBUTING.md). Licensed under the [GNU Affero General Public License v3.0 only](LICENSE).

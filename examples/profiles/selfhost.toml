@@ -1,0 +1,13 @@
+[[profiles]]
+id = "selfhost"
+title = "Self-hosting"
+keywords = ["self-hosted"]
+synonyms = ["home server"]
+topics = ["homelab","self-hosted"]
+languages = []
+exclude = ["course homework"]
+min_age = 0
+max_age = 730
+priority = 8
+sources = ["*"]
+interval_minutes = 360

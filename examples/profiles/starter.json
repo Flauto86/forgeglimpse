@@ -1,0 +1,104 @@
+[
+  {
+    "id": "ai",
+    "title": "Local AI",
+    "keywords": [
+      "local llm",
+      "ollama"
+    ],
+    "synonyms": [
+      "language model"
+    ],
+    "topics": [
+      "llm",
+      "inference"
+    ],
+    "languages": [],
+    "exclude": [
+      "course homework"
+    ],
+    "min_age": 0,
+    "max_age": 730,
+    "priority": 9,
+    "sources": [
+      "*"
+    ],
+    "interval_minutes": 360
+  },
+  {
+    "id": "rust",
+    "title": "Rust",
+    "keywords": [
+      "rust"
+    ],
+    "synonyms": [
+      "rustlang"
+    ],
+    "topics": [
+      "rust"
+    ],
+    "languages": [
+      "Rust"
+    ],
+    "exclude": [
+      "course homework"
+    ],
+    "min_age": 0,
+    "max_age": 730,
+    "priority": 8,
+    "sources": [
+      "*"
+    ],
+    "interval_minutes": 360
+  },
+  {
+    "id": "music",
+    "title": "Music technology",
+    "keywords": [
+      "musicxml",
+      "midi"
+    ],
+    "synonyms": [
+      "sheet music"
+    ],
+    "topics": [
+      "music-notation"
+    ],
+    "languages": [],
+    "exclude": [
+      "course homework"
+    ],
+    "min_age": 0,
+    "max_age": 730,
+    "priority": 7,
+    "sources": [
+      "*"
+    ],
+    "interval_minutes": 360
+  },
+  {
+    "id": "selfhost",
+    "title": "Self-hosting",
+    "keywords": [
+      "self-hosted"
+    ],
+    "synonyms": [
+      "home server"
+    ],
+    "topics": [
+      "homelab",
+      "self-hosted"
+    ],
+    "languages": [],
+    "exclude": [
+      "course homework"
+    ],
+    "min_age": 0,
+    "max_age": 730,
+    "priority": 8,
+    "sources": [
+      "*"
+    ],
+    "interval_minutes": 360
+  }
+]

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>ForgeGlimpse</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header>
+    <div class="wrap top">
+      <a class="logo" href="#projects">
+        <svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="#08775e"/>
+          <circle cx="18" cy="18" r="10.4" fill="none" stroke="#bdf9d9" stroke-width="1.6" stroke-dasharray="47 19" transform="rotate(-20 18 18)"/>
+          <path d="M11 25l4-10 10-4-4 10z" fill="white"/>
+          <circle cx="18" cy="18" r="2.3" fill="#08775e"/>
+        </svg>ForgeGlimpse
+      </a>
+      <nav aria-label="Main navigation"></nav>
+      <div class="flex tools">
+        <select id="language" aria-label="Language / Язык">
+          <option value="en" lang="en">EN</option>
+          <option value="ru" lang="ru">RU</option>
+        </select>
+        <button class="icon" id="refresh" type="button" title="Refresh" aria-label="Refresh">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5M20 10a8.2 8.2 0 0 0-15-3M4 14a8.2 8.2 0 0 0 15 3"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap" id="content" tabindex="-1">
+    <div class="empty" role="status">Loading projects…</div>
+  </main>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <footer class="wrap row">
+    <span>ForgeGlimpse · Moscow time · A dash means no data yet</span>
+    <a href="https://github.com/Flauto86/forgeglimpse" target="_blank" rel="noreferrer noopener">Source code · AGPL-3.0</a>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,9 @@
+/target
+.env
+.env.*
+!.env.example
+*.log
+/config/local.toml
+/output/
+/.playwright-cli/
+*.dump

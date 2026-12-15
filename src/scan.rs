@@ -1,0 +1,404 @@
+use crate::{
+    config::{Config, Profile},
+    http::Http,
+    model::{Query, RawProject, SourceCollector},
+    sources::github::Github,
+    store,
+};
+use anyhow::{Context, Result, ensure};
+use chrono::Utc;
+use sqlx::{PgPool, types::Json};
+use std::collections::{BTreeMap, HashSet};
+
+pub async fn error(db: &PgPool, run: i64, source: &str, msg: &str) -> Result<()> {
+    tracing::warn!(source, run, error = msg, "scan incomplete");
+    sqlx::query("INSERT INTO source_errors(run_id,source,message) VALUES($1,$2,$3)")
+        .bind(run)
+        .bind(source)
+        .bind(msg)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+async fn status(db: &PgPool, src: &str, count: usize, failed: bool) -> Result<()> {
+    let state = match (failed, count) {
+        (true, 0) => "unavailable",
+        (true, _) => "partial",
+        _ => "ok",
+    };
+    sqlx::query("INSERT INTO source_status(source,status,count) VALUES($1,$2,$3) ON CONFLICT(source) DO UPDATE SET checked_at=now(),status=$2,count=$3").bind(src).bind(state).bind(count as i32).execute(db).await?;
+    Ok(())
+}
+async fn mark_profile(db: &PgPool, id: &str, src: &str) -> Result<()> {
+    sqlx::query("WITH stamp AS (INSERT INTO profile_runs(profile_id,source) VALUES($1,$2) ON CONFLICT(profile_id,source) DO UPDATE SET checked_at=now()) UPDATE profiles SET last_scan=now() WHERE id=$1").bind(id).bind(src).execute(db).await?;
+    Ok(())
+}
+async fn due(db: &PgPool, c: &Config, source: &str) -> Result<Vec<Profile>> {
+    let ids:Vec<String>=sqlx::query_scalar("SELECT p.id FROM profiles p LEFT JOIN profile_runs r ON r.profile_id=p.id AND source=$1 WHERE active AND (checked_at IS NULL OR checked_at<=now()-make_interval(mins=>(settings->>'interval_minutes')::int)) ORDER BY checked_at NULLS FIRST,(settings->>'priority')::int DESC,p.id").bind(source).fetch_all(db).await?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| c.profiles.iter().find(|p| p.id == id).cloned())
+        .collect())
+}
+fn profile_query(p: &Profile, limit: usize) -> Query {
+    let mut terms: Vec<_> = p
+        .keywords
+        .iter()
+        .chain(&p.synonyms)
+        .map(|t| format!("\"{t}\""))
+        .collect();
+    terms.extend(p.topics.iter().map(|s| format!("topic:{s}")));
+    terms.extend(p.languages.iter().map(|s| format!("language:{s}")));
+    let i = Utc::now().timestamp() as usize / (60 * p.interval_minutes as usize);
+    Query {
+        term: terms[i % terms.len()].clone(),
+        limit,
+        min_age: p.min_age,
+        max_age: p.max_age,
+        mode: "profile".into(),
+    }
+}
+async fn github(
+    db: &PgPool,
+    c: &Config,
+    run: i64,
+    http: Http,
+    due: &[Profile],
+    only: Option<&str>,
+) -> Result<Vec<RawProject>> {
+    let g = Github::new(http, "https://api.github.com");
+    let limit = c.scanner.max_projects_per_source;
+    let mut rows = vec![];
+    let mut failed = false;
+    let mut names = if let Some(name) = only {
+        vec![name.to_owned()]
+    } else {
+        sqlx::query_scalar::<_,String>("SELECT substring(w.canonical from 20) FROM watchlist w LEFT JOIN projects p USING(canonical) WHERE w.canonical LIKE 'https://github.com/%' ORDER BY p.last_seen NULLS FIRST,w.added_at LIMIT $1").bind(limit as i64).fetch_all(db).await?
+    };
+    let mut signals = Vec::new();
+    if only.is_none() {
+        let profiles: Vec<_> = due
+            .iter()
+            .filter(|p| p.accepts("github"))
+            .take(c.scanner.profile_queries.min(limit / 2))
+            .collect();
+        let general = limit - profiles.len() * ((limit / 2) / profiles.len().max(1)).min(10);
+        let mut queries = vec![];
+        for (i, mode) in ["recent", "trending", "first"].iter().enumerate() {
+            let n = general / 3 + usize::from(i < general % 3);
+            if n > 0 {
+                queries.push((
+                    None,
+                    Query {
+                        mode: mode.to_string(),
+                        limit: n,
+                        ..Query::default()
+                    },
+                ))
+            }
+        }
+        for p in &profiles {
+            queries.push((
+                Some(&p.id),
+                profile_query(p, ((limit / 2) / profiles.len()).min(10)),
+            ))
+        }
+        for (id, q) in queries {
+            match g.collect(&q).await {
+                Ok(mut got) => {
+                    if got.iter().any(|r| r.data["partial_errors"].is_array()) {
+                        failed = true;
+                        error(db, run, "github", "incomplete search results").await?;
+                    }
+                    rows.append(&mut got);
+                    if let Some(id) = id {
+                        mark_profile(db, id, "github").await?;
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    error(db, run, "github", &e.to_string()).await?
+                }
+            }
+        }
+        match g.signals().await {
+            Ok(events) => signals = events,
+            Err(e) => {
+                failed = true;
+                error(db, run, "github", &format!("events: {e}")).await?
+            }
+        }
+        // Revisit recent candidates, even when they have left the discovery window.
+        let previous:Vec<String>=sqlx::query_scalar("SELECT name FROM projects WHERE current_data->>'source'='github' AND last_seen<now()-interval '20 hours' ORDER BY (score->>'total')::int DESC,last_seen LIMIT 3").fetch_all(db).await?;
+        names.extend(previous);
+        let mut candidates: Vec<_> = rows.iter().collect();
+        candidates.sort_by_key(|r| std::cmp::Reverse(r.data["stars"].as_i64()));
+        let mut distinct = HashSet::new();
+        names.extend(
+            candidates
+                .iter()
+                .filter(|r| distinct.insert(r.url.clone()))
+                .map(|r| r.name.clone())
+                .take(c.scanner.detail_limit),
+        );
+    }
+    names.extend(signals.iter().map(|(name, _, _)| name.clone()));
+    let priority: HashSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut seen = HashSet::new();
+    for (i, name) in names
+        .into_iter()
+        .filter(|s| seen.insert(s.to_lowercase()))
+        .take(limit)
+        .enumerate()
+    {
+        let res = if only.is_some() || i < c.scanner.detail_limit {
+            g.detail(&name).await
+        } else {
+            g.watch(&name).await
+        };
+        match res {
+            Ok(mut r) => {
+                if let Some((_, kind, at)) = signals.iter().find(|(n, _, _)| n == &name) {
+                    r.data["event"] = serde_json::json!({"kind":kind,"at":at,"url":"https://api.github.com/events?per_page=100","fetched_at":r.fetched_at});
+                }
+                if let Some(stages) = r.data["partial_errors"].as_array() {
+                    failed = true;
+                    error(db, run, "github", &format!("{}: {:?}", r.name, stages)).await?
+                }
+                rows.push(r)
+            }
+            Err(e) => {
+                failed = true;
+                error(db, run, "github", &e.to_string()).await?
+            }
+        }
+    }
+    rows.sort_by_key(|p| {
+        std::cmp::Reverse((
+            priority.contains(&p.name.to_ascii_lowercase()),
+            p.data["head_sha"].is_string(),
+        ))
+    });
+    let mut keep = HashSet::new();
+
+    rows.retain(|p| {
+        if keep.len() < limit {
+            keep.insert(p.url.clone());
+            true
+        } else {
+            keep.contains(&p.url)
+        }
+    });
+    status(db, "github", store::distinct(&rows), failed).await?;
+    Ok(rows)
+}
+
+pub async fn run(db: &PgPool, c: &Config, key: &str, only: Option<&str>) -> Result<i64> {
+    let mut lock = db.begin().await?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(190110345)")
+            .fetch_one(&mut *lock)
+            .await?,
+        "scan already running"
+    );
+    sqlx::query("UPDATE scan_runs SET status='interrupted',finished_at=now(),processed=(SELECT count(*) FROM project_snapshots WHERE run_id=scan_runs.id) WHERE status='running' AND run_key<>$1").bind(key).execute(db).await?;
+    let (run,state):(i64,String)=sqlx::query_as("INSERT INTO scan_runs(run_key) VALUES($1) ON CONFLICT(run_key) DO UPDATE SET run_key=$1 RETURNING id,status").bind(key).fetch_one(db).await?;
+    if matches!(state.as_str(), "ok" | "partial") {
+        return Ok(run);
+    }
+    sqlx::query("UPDATE scan_runs SET status='running',finished_at=NULL WHERE id=$1")
+        .bind(run)
+        .execute(db)
+        .await?;
+    let result = collect(db, c, run, only).await;
+    let n = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM project_snapshots WHERE run_id=$1")
+        .bind(run)
+        .fetch_one(db)
+        .await?;
+    let errors = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM source_errors WHERE run_id=$1")
+        .bind(run)
+        .fetch_one(db)
+        .await?;
+    let state = if result.is_err() || n == 0 && errors > 0 {
+        "failed"
+    } else if errors > 0 {
+        "partial"
+    } else {
+        "ok"
+    };
+    sqlx::query("UPDATE scan_runs SET status=$2,processed=$3,finished_at=now() WHERE id=$1")
+        .bind(run)
+        .bind(state)
+        .bind(n as i32)
+        .execute(db)
+        .await?;
+    lock.commit().await?;
+    tracing::info!(run, state, n, errors, "scan complete");
+    result?;
+    ensure!(state != "failed", "no results, see source_errors");
+    Ok(run)
+}
+async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Result<()> {
+    let c = &c.effective(db).await?;
+    let http = Http::new()?;
+    let mut raw = vec![];
+    let profiles = due(db, c, "github").await?;
+    if only.is_some() || c.scanner.sources.iter().any(|s| s == "github") {
+        raw.extend(github(db, c, run, http.clone(), &profiles, only).await?);
+    }
+    if only.is_none() {
+        use futures_util::{StreamExt, stream};
+        let sources = c
+            .scanner
+            .sources
+            .iter()
+            .filter(|s| *s != "github")
+            .cloned()
+            .collect::<Vec<_>>();
+        let jobs = stream::iter(sources)
+            .map(|src| {
+                let http = http.clone();
+                async move {
+                    let profiles = due(db, c, &src).await?;
+                    let adapter = crate::sources::other::build(&src, http.clone(), &c.scanner.rss)?;
+                    let mut rows = vec![];
+                    let mut failed = false;
+                    let limit = c.scanner.max_projects_per_source;
+                    let p = profiles.iter().find(|p| p.accepts(&src));
+                    let quota = if p.is_some() { (limit / 3).min(15) } else { 0 };
+                    let mut queries = vec![(
+                        None,
+                        Query {
+                            limit: limit - quota,
+                            ..Query::default()
+                        },
+                    )];
+                    if let Some(p) = p
+                        && quota > 0
+                    {
+                        queries.push((
+                            Some(&p.id),
+                            Query {
+                                term: p.keywords[0].clone(),
+                                limit: quota,
+                                min_age: p.min_age,
+                                max_age: p.max_age,
+                                mode: "profile".into(),
+                            },
+                        ))
+                    }
+                    for (id, q) in queries {
+                        match adapter.collect(&q).await {
+                            Ok(mut got) => {
+                                if got.iter().any(|r| r.data["partial_errors"].is_array()) {
+                                    failed = true;
+                                    error(db, run, &src, "partial response").await?
+                                }
+                                rows.append(&mut got);
+                                if let Some(id) = id {
+                                    mark_profile(db, id, &src).await?;
+                                }
+                            }
+                            Err(e) => {
+                                failed = true;
+                                error(db, run, &src, &e.to_string()).await?;
+                                break;
+                            }
+                        }
+                    }
+                    if !matches!(src.as_str(), "hn" | "reddit" | "rss") {
+                        let watched: Vec<(String, String)> = sqlx::query_as(
+                            "SELECT p.canonical, (array_agg(s.raw_data->>'name' ORDER BY s.fetched_at DESC))[1]
+                             FROM watchlist w JOIN projects p USING(canonical)
+                             JOIN project_sources s ON s.project_id=p.id
+                             WHERE s.source=$1 GROUP BY p.canonical
+                             ORDER BY max(s.fetched_at) LIMIT $2",
+                        )
+                        .bind(&src)
+                        .bind(limit.min(10) as i64)
+                        .fetch_all(db)
+                        .await?;
+                        for (key, name) in watched {
+                            if rows.iter().any(|r| store::canonical(&r.url).ok().as_deref() == Some(&key)) {
+                                continue;
+                            }
+                            match crate::sources::other::refresh(&http, &src, &name, &key).await {
+                                Ok(r) => {
+                                    if rows.len() >= limit {
+                                        rows.pop();
+                                    }
+                                    rows.insert(0, r)
+                                }
+                                Err(e) => {
+                                    failed = true;
+                                    error(db, run, &src, &e.to_string()).await?;
+                                }
+                            }
+                        }
+                    }
+                    status(db, &src, store::distinct(&rows), failed).await?;
+                    Ok::<_, anyhow::Error>(rows)
+                }
+            })
+            .buffer_unordered(5);
+        futures_util::pin_mut!(jobs);
+        while let Some(rows) = jobs.next().await {
+            raw.extend(rows?)
+        }
+    }
+    let mut groups: BTreeMap<String, Vec<RawProject>> = BTreeMap::new();
+    for r in raw {
+        match store::canonical(&r.url) {
+            Ok(key) => groups.entry(key).or_default().push(r),
+            Err(_) => error(db, run, &r.source, "invalid project URL").await?,
+        }
+    }
+    let mut selected: Vec<_> = groups
+        .iter()
+        .filter(|(_, rows)| rows[0].data["readme"].is_string() || only.is_some())
+        .map(|(k, rows)| (rows[0].data["stars"].as_i64(), k.clone()))
+        .collect();
+    selected.sort_by(|a, b| b.cmp(a));
+    let mut chosen = HashSet::new();
+    if c.llm.enabled {
+        for (_, key) in selected.into_iter().take(c.llm.max_projects) {
+            let r = &mut groups.get_mut(&key).unwrap()[0];
+            if let Err(e) = crate::llm::embedding(&c.llm, r).await {
+                error(db, run, "embedding", &e.to_string()).await?
+            }
+            chosen.insert(key);
+        }
+    }
+    let mut peers: Vec<_> = sqlx::query_scalar::<_, Json<RawProject>>(
+        "SELECT current_data FROM projects ORDER BY (score->>'total')::int DESC LIMIT 200",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|x| x.0)
+    .collect();
+    let mut keys: HashSet<_> = peers
+        .iter()
+        .filter_map(|r| store::canonical(&r.url).ok())
+        .collect();
+    for (k, rows) in &groups {
+        if keys.insert(k.clone()) && peers.len() < 300 {
+            peers.push(rows[0].clone())
+        }
+    }
+    for (key, rows) in &groups {
+        let (id, _score, r) = store::record(db, c, run, rows, &peers)
+            .await
+            .context("save project")?;
+        crate::telegram::events(db, c, id, &r, &_score).await?;
+        if chosen.contains(key)
+            && let Err(e) = crate::llm::analyze(db, &c.llm, id, &r).await
+        {
+            error(db, run, "llm", &e.to_string()).await?
+        }
+    }
+    if only.is_none() && !groups.is_empty() {
+        store::clusters(db).await?;
+    }
+    Ok(())
+}

@@ -1,0 +1,13 @@
+[[profiles]]
+id = "music"
+title = "Music technology"
+keywords = ["musicxml","midi"]
+synonyms = ["sheet music"]
+topics = ["music-notation"]
+languages = []
+exclude = ["course homework"]
+min_age = 0
+max_age = 730
+priority = 7
+sources = ["*"]
+interval_minutes = 360

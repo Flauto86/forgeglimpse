@@ -1,0 +1,41 @@
+[database]
+# DATABASE_URL overrides this. Empty uses POSTGRES_PASSWORD and Compose DNS.
+url = ""
+
+[scanner]
+interval_minutes = 360
+max_projects_per_source = 100
+min_score_for_notification = 70
+detail_limit = 2
+sources = ["github","gitlab","huggingface","crates","pypi","npm","dockerhub","hn"]
+rss = []
+denied_licenses = []
+profile_queries = 6
+
+[llm]
+enabled = false
+provider = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:7b"
+embedding_model = "" # Set to an installed model such as nomic-embed-text:latest for vectors
+max_projects = 2
+timeout_seconds = 480
+[llm.models]
+# utility = "qwen3:latest"
+# commercial = "qwen3:latest"
+
+[telegram]
+enabled = false
+bot_token = ""
+chat_id = ""
+daily_hour = 10
+weekly_hour = 11
+notifications = ["daily","weekly","urgent","growth","release","security","license"]
+profiles = []
+
+[security]
+sandbox_enabled = true
+network_enabled = false
+timeout_seconds = 120
+max_memory_mb = 2048
+cpus = 1.0

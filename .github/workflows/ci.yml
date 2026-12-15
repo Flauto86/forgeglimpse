@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  tests:
+    name: Rust, JavaScript and PostgreSQL 16
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - name: Check formatting and JavaScript syntax
+        run: |
+          cargo fmt --all --check
+          for script in web/*.js; do node --check "$script"; done
+      - name: Check Rust
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Test against an isolated database
+        shell: bash
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          db=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:16-alpine)
+          trap 'docker stop "$db" >/dev/null' EXIT
+          for attempt in {1..90}; do
+            if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            if [[ "$attempt" == 90 ]]; then exit 1; fi
+            sleep 1
+          done
+          port=$(docker port "$db" 5432/tcp | cut -d: -f2)
+          export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:$port/postgres"
+          cargo test --workspace --locked
+
+  compose:
+    name: Clean Docker Compose installation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and start with the public defaults
+        run: |
+          test ! -e .env
+          docker compose config --quiet
+          docker compose up -d --build --wait --wait-timeout 120
+      - name: Verify readiness and first-run state
+        run: |
+          curl -fsS http://127.0.0.1:17862/health | jq -e '.ok == true'
+          curl -fsS http://127.0.0.1:17862/api/state | jq -e '.setup_complete == false and .total == 0'
+      - name: Print service status on failure
+        if: failure()
+        run: docker compose ps -a
+      - name: Remove the temporary installation
+        if: always()
+        run: docker compose down --volumes --remove-orphans

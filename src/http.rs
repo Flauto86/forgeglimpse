@@ -1,0 +1,182 @@
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{Client, Url, header::HeaderMap};
+use serde_json::Value;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep, sleep_until},
+};
+
+const MAX: usize = 4 * 1024 * 1024;
+type Cache = HashMap<String, (Instant, String, HeaderMap)>;
+#[derive(Clone)]
+pub struct Http {
+    client: Client,
+    cache: Arc<Mutex<Cache>>,
+    next: Arc<Mutex<HashMap<String, Instant>>>,
+}
+impl Http {
+    pub fn new() -> Result<Self> {
+        let client = Client::builder()
+            .user_agent("ForgeGlimpse/0.1 (public open source discovery)")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(7))
+            .build()?;
+        Ok(Self {
+            client,
+            cache: Default::default(),
+            next: Default::default(),
+        })
+    }
+    async fn fetch(&self, raw: &str, body: Option<&Value>) -> Result<(String, HeaderMap)> {
+        let url = Url::parse(raw)?;
+        let host = url.host_str().context("missing host")?;
+        ensure!(
+            url.scheme() == "https" || cfg!(test) && host == "127.0.0.1",
+            "HTTPS required"
+        );
+        ensure!(
+            url.username().is_empty() && url.password().is_none(),
+            "credentials in URL"
+        );
+        if body.is_none()
+            && let Some((at, t, h)) = self.cache.lock().await.get(raw)
+            && at.elapsed() < Duration::from_secs(120)
+        {
+            return Ok((t.clone(), h.clone()));
+        }
+        let search = host == "api.github.com" && url.path().starts_with("/search/");
+        let key = if search { "github-search" } else { host };
+        let token = match host {
+            "api.github.com" => std::env::var("GITHUB_TOKEN").ok(),
+            "oauth.reddit.com" => std::env::var("REDDIT_TOKEN").ok(),
+            _ => None,
+        }
+        .filter(|t| !t.is_empty());
+        let delay = if search {
+            if token.is_some() { 2100 } else { 6100 }
+        } else if host == "crates.io" {
+            1100
+        } else {
+            200
+        };
+        for n in 0..3 {
+            let at = {
+                let mut next = self.next.lock().await;
+                let at = next
+                    .get(key)
+                    .copied()
+                    .unwrap_or_else(Instant::now)
+                    .max(Instant::now());
+                ensure!(
+                    at <= Instant::now() + Duration::from_secs(15),
+                    "{host} temporarily rate limited"
+                );
+                next.insert(key.into(), at + Duration::from_millis(delay));
+                at
+            };
+            sleep_until(at).await;
+            let mut req = if let Some(b) = body {
+                self.client.post(url.clone()).json(b)
+            } else {
+                self.client.get(url.clone())
+            };
+            if let Some(t) = &token {
+                req = req.bearer_auth(t)
+            }
+            match req.send().await {
+                Ok(mut res) => {
+                    let status = res.status();
+                    let h = res.headers().clone();
+                    let exhausted = h.get("x-ratelimit-remaining").is_some_and(|x| x == "0");
+                    let wait = h
+                        .get("retry-after")
+                        .and_then(|s| s.to_str().ok()?.parse::<u64>().ok());
+                    if exhausted || wait.is_some() {
+                        let reset = h
+                            .get("x-ratelimit-reset")
+                            .and_then(|v| v.to_str().ok()?.parse::<i64>().ok())
+                            .map(|t| {
+                                t.saturating_sub(chrono::Utc::now().timestamp()).max(1) as u64
+                            });
+                        let until = Instant::now()
+                            + Duration::from_secs(wait.or(reset).unwrap_or(60).min(86400));
+                        self.next
+                            .lock()
+                            .await
+                            .entry(key.to_string())
+                            .and_modify(|v| *v = (*v).max(until));
+                    }
+                    if status.is_success() {
+                        ensure!(
+                            res.content_length().unwrap_or(0) <= MAX as u64,
+                            "response limit"
+                        );
+                        let mut bytes = vec![];
+                        while let Some(b) = res.chunk().await.map_err(|e| e.without_url())? {
+                            ensure!(bytes.len() + b.len() <= MAX, "response limit");
+                            bytes.extend_from_slice(&b)
+                        }
+                        let text = String::from_utf8(bytes)
+                            .map_err(|_| anyhow::anyhow!("non-UTF8 response"))?;
+                        if body.is_none() && text.len() < 512 * 1024 {
+                            let mut c = self.cache.lock().await;
+                            if c.len() >= 64 {
+                                c.clear()
+                            }
+                            c.insert(raw.into(), (Instant::now(), text.clone(), h.clone()));
+                        }
+                        return Ok((text, h));
+                    }
+                    if n == 2 || exhausted || !(status.is_server_error() || status.as_u16() == 429)
+                    {
+                        bail!("{host} HTTP {status}")
+                    }
+                }
+                Err(e) if n == 2 => return Err(e.without_url().into()),
+                Err(_) => {}
+            }
+            sleep(Duration::from_millis(350 << n)).await;
+        }
+        bail!("retry limit")
+    }
+    pub async fn text(&self, url: &str) -> Result<String> {
+        Ok(self.fetch(url, None).await?.0)
+    }
+    pub async fn json_headers(&self, url: &str) -> Result<(Value, HeaderMap)> {
+        let (t, h) = self.fetch(url, None).await?;
+        Ok((serde_json::from_str(&t)?, h))
+    }
+    pub async fn json(&self, url: &str) -> Result<Value> {
+        Ok(self.json_headers(url).await?.0)
+    }
+    pub async fn post(&self, url: &str, body: &Value) -> Result<Value> {
+        Ok(serde_json::from_str(&self.fetch(url, Some(body)).await?.0)?)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    #[tokio::test]
+    async fn retry_cache() -> Result<()> {
+        let m = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&m)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("42"))
+            .expect(1)
+            .mount(&m)
+            .await;
+        let client = Http::new()?;
+        for _ in 0..2 {
+            assert_eq!(client.json(&m.uri()).await?, 42)
+        }
+        Ok(())
+    }
+}

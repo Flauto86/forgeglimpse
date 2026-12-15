@@ -1,0 +1,218 @@
+use crate::{config::Config, model::RawProject, scoring};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sqlx::{PgPool, types::Json};
+use std::collections::BTreeSet;
+use url::Url;
+
+pub fn canonical(raw: &str) -> Result<String> {
+    let mut u = Url::parse(raw)?;
+    ensure!(
+        u.scheme() == "https" && u.username().is_empty() && u.password().is_none(),
+        "invalid project URL"
+    );
+    u.set_fragment(None);
+    if matches!(
+        u.host_str(),
+        Some("github.com" | "www.github.com" | "codeberg.org")
+    ) {
+        let mut parts = u
+            .path_segments()
+            .context("no path")?
+            .filter(|p| !p.is_empty());
+        let owner = parts.next().context("no owner")?;
+        let repo = parts.next().context("no repo")?.trim_end_matches(".git");
+        ensure!(valid_name(&format!("{owner}/{repo}")), "invalid name");
+        return Ok(format!(
+            "https://{}/{owner}/{repo}",
+            u.host_str().unwrap().trim_start_matches("www.")
+        )
+        .to_ascii_lowercase());
+    }
+    Ok(u.as_str().trim_end_matches('/').into())
+}
+pub fn valid_name(s: &str) -> bool {
+    s.split('/').count() == 2
+        && s.split('/').all(|p| {
+            !matches!(p, "" | "." | "..")
+                && p.len() <= 100
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+pub fn repo(s: &str) -> Result<String> {
+    ensure!(valid_name(s), "owner/repo required");
+    canonical(&format!("https://github.com/{s}"))
+}
+pub async fn watch(db: &PgPool, key: &str, add: bool) -> Result<()> {
+    sqlx::query(if add {
+        "INSERT INTO watchlist(canonical) VALUES ($1) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM watchlist WHERE canonical=$1"
+    })
+    .bind(key)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn record(
+    db: &PgPool,
+    c: &Config,
+    run: i64,
+    rows: &[RawProject],
+    peers: &[RawProject],
+) -> Result<(i64, Value, RawProject)> {
+    let mut r = rows
+        .iter()
+        .max_by_key(|p| {
+            (
+                p.source == "github",
+                p.data["head_sha"].is_string(),
+                p.data["stars"].is_number(),
+                p.fetched_at,
+            )
+        })
+        .context("empty project")?
+        .clone();
+    let key = canonical(&r.url)?;
+    let mut tx = db.begin().await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO projects(canonical,name,url,last_seen,current_data,score) VALUES ($1,$2,$3,$4,$5,'{}') ON CONFLICT(canonical) DO UPDATE SET canonical=excluded.canonical RETURNING id")
+ .bind(&key).bind(&r.name).bind(&r.url).bind(r.fetched_at).bind(Json(&r)).fetch_one(&mut *tx).await?;
+    if let Some((score,Json(old)))=sqlx::query_as::<_,(Value,Json<RawProject>)>("SELECT score,raw_data FROM project_scores JOIN project_snapshots USING(project_id,run_id) WHERE project_id=$1 AND run_id=$2").bind(id).bind(run).fetch_optional(&mut *tx).await?{return Ok((id,score,old))}
+    for row in rows {
+        sqlx::query("INSERT INTO project_sources VALUES($1,$2,$3,$4,$5) ON CONFLICT(project_id,source,evidence) DO UPDATE SET fetched_at=excluded.fetched_at,raw_data=excluded.raw_data")
+ .bind(id).bind(&row.source).bind(&row.evidence).bind(row.fetched_at).bind(Json(row)).execute(&mut *tx).await?;
+        for field in ["downloads", "pulls"] {
+            if r.data[field].is_null() && row.data[field].is_number() {
+                r.data[field] = row.data[field].clone();
+                r.data[format!("{field}_source")] = json!(row.source)
+            }
+        }
+    }
+    let sources:Vec<String>=sqlx::query_scalar("SELECT DISTINCT source FROM project_sources WHERE project_id=$1 AND fetched_at>now()-interval '30 days' ORDER BY source").bind(id).fetch_all(&mut *tx).await?;
+    r.data["mentions"] = json!(sources.len());
+    r.data["sources"] = json!(sources);
+    let history:Vec<_>=sqlx::query_scalar::<_,Json<RawProject>>("SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND fetched_at>now()-interval '34 days' ORDER BY fetched_at DESC").bind(id).fetch_all(&mut *tx).await?.into_iter().map(|x|x.0).collect();
+    if let Some(prev) = history.iter().find(|x| x.source == r.source) {
+        // A matching push timestamp allows cached evidence, always dated separately.
+        if r.data["pushed_at"].is_string()
+            && r.data["pushed_at"] == prev.data["pushed_at"]
+            && r.data["head_sha"].is_null()
+            && prev.data["head_sha"].is_string()
+        {
+            for k in [
+                "readme",
+                "readme_sha",
+                "license_sha",
+                "structure",
+                "ci",
+                "docker",
+                "tests",
+                "quickstart",
+                "examples",
+                "dependencies",
+                "dependencies_sha",
+                "files_reviewed",
+                "findings",
+                "release",
+                "last_release_at",
+                "head_sha",
+            ] {
+                if !r.data[k].is_null() {
+                    continue;
+                }
+                if let Some(v) = prev.data.get(k) {
+                    r.data[k] = v.clone()
+                }
+            }
+            r.data["detail_as_of"] = prev
+                .data
+                .get("detail_as_of")
+                .cloned()
+                .unwrap_or(json!(prev.fetched_at));
+        }
+    }
+    if let Some(head)=r.data["head_sha"].as_str()&&let Some(v)=sqlx::query_scalar::<_,Value>("SELECT result FROM project_analyses WHERE project_id=$1 AND task='sandbox' AND input->>'head_sha'=$2 ORDER BY created_at DESC LIMIT 1").bind(id).bind(head).fetch_optional(&mut *tx).await?{r.data["sandbox_ok"]=v["sandbox_ok"].clone()}
+    let profiles: Vec<_> = c
+        .profiles
+        .iter()
+        .filter(|p| p.matches(&r))
+        .map(|p| (p.id.clone(), p.priority))
+        .collect();
+    let matched: Vec<_> = profiles.iter().map(|p| p.0.as_str()).collect();
+    let score = scoring::evaluate(&r, &history, peers, &profiles, &c.scanner.denied_licenses);
+    sqlx::query("UPDATE projects SET last_seen=$7,current_data=$2,score=$3,matches=$4,name=$5,url=$6 WHERE id=$1 AND last_seen<=$7")
+ .bind(id).bind(Json(&r)).bind(&score).bind(&matched).bind(&r.name).bind(&r.url).bind(r.fetched_at).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO project_snapshots VALUES($1,$2,$3,$4)")
+        .bind(id)
+        .bind(run)
+        .bind(r.fetched_at)
+        .bind(Json(&r))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO project_scores(project_id,run_id,score) VALUES($1,$2,$3)")
+        .bind(id)
+        .bind(run)
+        .bind(&score)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(tag) = r.data["release"].as_str().filter(|s| !s.is_empty()) {
+        let t = r.data["last_release_at"]
+            .as_str()
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        sqlx::query("INSERT INTO project_releases VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            .bind(id)
+            .bind(tag)
+            .bind(t)
+            .bind(&r.evidence)
+            .bind(r.fetched_at)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (k, sql) in [
+        (
+            "dependencies",
+            "INSERT INTO project_dependencies SELECT $1,$2,jsonb_array_elements($3)",
+        ),
+        (
+            "findings",
+            "INSERT INTO project_security_findings SELECT $1,$2,jsonb_array_elements($3)",
+        ),
+    ] {
+        if r.data[k].is_array() {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(run)
+                .bind(&r.data[k])
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok((id, score, r))
+}
+
+pub async fn clusters(db: &PgPool) -> Result<()> {
+    sqlx::query("SELECT refresh_clusters()").execute(db).await?;
+    Ok(())
+}
+pub fn distinct(rows: &[RawProject]) -> usize {
+    rows.iter()
+        .filter_map(|r| canonical(&r.url).ok())
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+#[test]
+fn identity() -> Result<()> {
+    assert_eq!(canonical("https://GitHub.com/A/B.git?ref=1")?, repo("a/b")?);
+    assert_eq!(
+        canonical("https://github.com/A/b/releases/tag/1")?,
+        repo("a/b")?
+    );
+    assert_ne!(repo("a/b")?, repo("c/b")?);
+    assert!(repo("a/..").is_err());
+    assert!(canonical("javascript:alert(1)").is_err());
+    Ok(())
+}

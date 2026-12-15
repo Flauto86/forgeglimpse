@@ -1,0 +1,13 @@
+[[profiles]]
+id = "ai"
+title = "Local AI"
+keywords = ["local llm","ollama"]
+synonyms = ["language model"]
+topics = ["llm","inference"]
+languages = []
+exclude = ["course homework"]
+min_age = 0
+max_age = 730
+priority = 9
+sources = ["*"]
+interval_minutes = 360
