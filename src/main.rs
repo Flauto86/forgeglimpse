@@ -41,13 +41,20 @@ async fn main() -> Result<()> {
         let name = std::env::args()
             .nth(2)
             .ok_or_else(|| anyhow::anyhow!("batch name required"))?;
-        return forgeglimpse::batch::run(
-            &db,
-            c.llm,
-            &name,
-            std::env::args().nth(3).as_deref() == Some("--retry-failed"),
-        )
-        .await;
+        let mut retry = false;
+        let mut follow = false;
+        for option in std::env::args().skip(3) {
+            match option.as_str() {
+                "--retry-failed" => retry = true,
+                "--follow" => follow = true,
+                _ => bail!("expected --follow or --retry-failed"),
+            }
+        }
+        return if follow {
+            forgeglimpse::batch::follow(&db, c.llm, &name, retry).await
+        } else {
+            forgeglimpse::batch::run(&db, c.llm, &name, retry).await
+        };
     }
     c.sync(&db).await?;
     match cmd.as_str() {

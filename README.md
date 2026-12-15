@@ -59,6 +59,10 @@ Choose **Add profile** in the wizard or Settings. Only the name and keywords are
 
 Saving a new or edited profile immediately checks the full catalog and queues a search across its enabled sources. Those services receive search terms derived from your profile. Select a profile in Settings to see its match count, last check and estimated next check. **Show projects** opens the filtered results. **Search now** checks this profile again. Results update automatically, including partial results when a source is unavailable.
 
+### Continuous Ollama analysis
+
+To check each new project once, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. See [queue controls](docs/configuration.md#continuous-local-analysis).
+
 ### AI connections
 
 Open **AI connections** during setup or in Settings. Choose **Continue with ChatGPT** to authorize this installation through [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source). Eligible requests use your ChatGPT plan or credit balance. You can [manage usage](https://chatgpt.com/settings/usage) in ChatGPT. No installed Codex client is required. OpenRouter also supports browser sign-in. Alternatively, connect a local Ollama installation, supply an OpenAI, OpenRouter or Claude API key, or use a compatible public HTTPS endpoint.

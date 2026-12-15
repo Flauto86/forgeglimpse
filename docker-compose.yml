@@ -72,9 +72,9 @@ services:
   ollama-batch:
     <<: *runtime
     profiles: ["batch"]
-    command: ["ollama-batch", "${FORGEGLIMPSE_BATCH:-catalog}"]
+    command: ["ollama-batch", "${FORGEGLIMPSE_BATCH:-catalog}", "--follow"]
     environment: *local
-    restart: on-failure
+    restart: unless-stopped
 volumes:
   ai_state:
   database:

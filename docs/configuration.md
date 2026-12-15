@@ -89,10 +89,19 @@ Run the following from the extracted directory. In PowerShell replace `./forgegl
 ./forgeglimpse scan
 ./forgeglimpse inspect rust-lang/rust
 ./forgeglimpse ollama-batch catalog
+./forgeglimpse ollama-batch catalog --follow
 ./forgeglimpse ollama-batch catalog --retry-failed
 ```
 
-The manual scan starts immediately, even before setup. Run it when no other scan is active. The explicit batch command runs local analysis for the catalog as it existed when the job started, even if periodic AI is disabled. It can take a long time. Repeat with the same job name and model to resume. Use another name for a new snapshot. The retry flag requeues exhausted failures. Keep the app running for `health`.
+The manual scan starts immediately, even before setup. Run it when no other scan is active. Keep the app running for `health`.
+
+### Continuous local analysis
+
+Configure a local Ollama model in `config/settings.toml`. The optional worker uses only local models, independently of the AI settings for regular scans. Run `docker compose up -d --build ollama-batch` or start the native command with `--follow`. Without that flag the native command processes a fixed snapshot and exits.
+
+The worker checks PostgreSQL at startup and every 15 seconds, including while a model responds or the queue is empty. A profile search, scheduled scan or manual import that stores a new project and snapshot makes it eligible. The latest available snapshot is pinned when a project joins the queue. Further observations of the same project do not enqueue it again. The default queue is `catalog`. Resume with the same name and models to keep pending jobs, progress and attempt counts. A different name starts a separate pass.
+
+Only one worker runs at a time. To pause it use `docker compose stop ollama-batch`. To resume it use `docker compose up -d ollama-batch`. It also resumes after Docker restarts unless stopped manually. After three unsuccessful attempts, failed jobs stay separate. Once the cause is resolved, stop the worker and use `--retry-failed` to requeue them. The flag can be combined with `--follow`.
 
 ## Ranking
 
