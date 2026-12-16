@@ -101,7 +101,11 @@ Configure a local Ollama model in `config/settings.toml`. The optional worker us
 
 The worker checks PostgreSQL at startup and every 15 seconds, including while a model responds or the queue is empty. A profile search, scheduled scan or manual import that stores a new project and snapshot makes it eligible. The latest available snapshot is pinned when a project joins the queue. Further observations of the same project do not enqueue it again. The default queue is `catalog`. Resume with the same name and models to keep pending jobs, progress and attempt counts. A different name starts a separate pass.
 
-Only one worker runs at a time. To pause it use `docker compose stop ollama-batch`. To resume it use `docker compose up -d ollama-batch`. It also resumes after Docker restarts unless stopped manually. After three unsuccessful attempts, failed jobs stay separate. Once the cause is resolved, stop the worker and use `--retry-failed` to requeue them. The flag can be combined with `--follow`.
+Only one worker runs at a time. Open **AI queue** to control the continuous worker. Pause lets the current project finish. It survives a restart and keeps discovering new arrivals. Resume allows the next job to start. Search by name or `#ID` to move one waiting project to the front, or choose a profile to prioritize all its pending matches in their existing order. After three unsuccessful attempts a job moves to the failed list. Resolve the problem, then choose **Retry all failed** to reset those attempts. The dashboard refreshes every five seconds. If the worker stops, its last checkpoint remains visible and controls are disabled.
+
+Throughput counts successful projects over the last 20 attempts, including time spent on failed attempts and scheduled retry delays. The estimate assumes no new arrivals and similar load. It is hidden while paused, offline or without a successful sample. The worker sends up to eight pinned snapshots together for embeddings, with single-project fallback. Text analyses still run separately. Inspect the worker log for `Ollama timings` to compare request time, model load, prompt evaluation and generation. See [local model comparison](ollama-benchmark.md).
+
+Use `docker compose stop ollama-batch` to stop the process. Start it again with `docker compose up -d ollama-batch`. The native `--retry-failed` flag can be combined with `--follow`. A saved pause remains in effect until you resume it.
 
 ## Ranking
 

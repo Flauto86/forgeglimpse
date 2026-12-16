@@ -1,6 +1,8 @@
 //! Local snapshot analysis with an optional continuous queue for newly discovered projects.
+mod control;
 use crate::{config::Llm, llm, model::RawProject};
 use anyhow::{Context, Result, ensure};
+use control::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, types::Json};
@@ -120,11 +122,15 @@ impl Queue {
         let Some(timer) = timer else {
             return Ok(task.await);
         };
+        let mut beat = tokio::time::interval(Duration::from_secs(3));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        beat.tick().await;
         tokio::pin!(task);
         loop {
             tokio::select! {
                 value=&mut task => return Ok(value),
                 _=timer.tick()=>{self.discover(db,key).await?;}
+                _=beat.tick()=>{ self.sync(db,key,Event::Tick).await?; }
             }
         }
     }
@@ -165,8 +171,8 @@ async fn load(db: &mut PgConnection, key: &str, c: &Llm, follow: bool) -> Result
     }
     Ok(q)
 }
-async fn process(db: &PgPool, c: &Llm, j: &Job) -> Result<()> {
-    let Json(mut r) = sqlx::query_scalar::<_, Json<RawProject>>(
+async fn process(db: &PgPool, c: &Llm, j: &Job, upcoming: Vec<Job>) -> Result<()> {
+    let Json(r) = sqlx::query_scalar::<_, Json<RawProject>>(
         "SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND run_id=$2",
     )
     .bind(j.id)
@@ -179,26 +185,62 @@ async fn process(db: &PgPool, c: &Llm, j: &Job) -> Result<()> {
         attempt = j.attempts + 1,
         "local analysis"
     );
-    llm::analyze(db, c, j.id, &r).await?;
-    if !c.embedding_model.is_empty() {
-        let fp = format!("snapshot:{}:{}", j.run, c.embedding_model);
-        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM project_analyses WHERE project_id=$1 AND task='embedding' AND fingerprint=$2)").bind(j.id).bind(&fp).fetch_one(db).await?{
- tracing::info!(project=j.id,stage="embedding","local vector");
- llm::embedding(c,&mut r).await?;
- let version=r.data["embedding_model"].as_str().context("no embedding model")?;
- let vector=&r.data["embedding"];
- let mut tx=db.begin().await?;
- sqlx::query("INSERT INTO project_analyses(project_id,task,provider,model,version,input,result,fingerprint)
- VALUES($1,'embedding','ollama',$2,'embedding/1',$3,$4,$5) ON CONFLICT DO NOTHING")
- .bind(j.id).bind(version).bind(json!({"url":r.url,"source":r.source,"fetched_at":r.fetched_at,"run_id":j.run,"vector":vector}))
- .bind(json!({"dimensions":vector.as_array().map(Vec::len)})).bind(&fp).execute(&mut *tx).await?;
- // Preserve the historical facts and any fresher observation from the periodic scanner.
- sqlx::query("UPDATE projects SET current_data=jsonb_set(current_data,'{data}',(current_data->'data') || $2::jsonb)
- WHERE id=$1 AND current_data->>'fetched_at'=$3")
- .bind(j.id).bind(json!({"embedding":vector,"embedding_model":version})).bind(serde_json::to_value(r.fetched_at)?.as_str()).execute(&mut *tx).await?;
- tx.commit().await?;
- }
+    llm::analyze(db, c, j.id, &r)
+        .await
+        .context("Ollama / chat")?;
+    if c.embedding_model.is_empty() {
+        return Ok(());
     }
+    let fp = format!("snapshot:{}:{}", j.run, c.embedding_model);
+    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM project_analyses WHERE project_id=$1 AND task='embedding' AND fingerprint=$2)")
+        .bind(j.id).bind(&fp).fetch_one(db).await? { return Ok(()); }
+    // Vectorize a small window of pinned snapshots in one call. Lookahead
+    // never marks jobs done or changes their order/attempt counters.
+    let mut jobs = vec![j.clone()];
+    let mut projects = vec![r];
+    for next in upcoming {
+        if let Some(Json(raw)) = sqlx::query_scalar::<_,Json<RawProject>>(
+            "SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND run_id=$2
+            AND NOT EXISTS (SELECT 1 FROM project_analyses WHERE project_id=$1 AND task='embedding' AND fingerprint=$3)")
+            .bind(next.id).bind(next.run).bind(format!("snapshot:{}:{}",next.run,c.embedding_model))
+            .fetch_optional(db).await? {
+            jobs.push(next);
+            projects.push(raw);
+        }
+    }
+    tracing::info!(
+        project = j.id,
+        stage = "embedding",
+        count = jobs.len(),
+        "local vector"
+    );
+    if let Err(e) = llm::embeddings(c, &mut projects).await {
+        if projects.len() == 1 {
+            return Err(e.context("Ollama / embed"));
+        }
+        tracing::warn!("vector batch unavailable, retrying current snapshot alone");
+        projects.truncate(1);
+        llm::embeddings(c, &mut projects)
+            .await
+            .context("Ollama / embed")?;
+    }
+    let mut tx = db.begin().await?;
+    for (j, r) in jobs.iter().zip(projects) {
+        let version = r.data["embedding_model"]
+            .as_str()
+            .context("no embedding model")?;
+        let vector = &r.data["embedding"];
+        let fp = format!("snapshot:{}:{}", j.run, c.embedding_model);
+        sqlx::query("INSERT INTO project_analyses(project_id,task,provider,model,version,input,result,fingerprint)
+            VALUES($1,'embedding','ollama',$2,'embedding/1',$3,$4,$5) ON CONFLICT DO NOTHING")
+            .bind(j.id).bind(version).bind(json!({"url":r.url,"source":r.source,"fetched_at":r.fetched_at,"run_id":j.run,"vector":vector}))
+            .bind(json!({"dimensions":vector.as_array().map(Vec::len)})).bind(&fp).execute(&mut *tx).await?;
+        // Preserve the historical facts and any fresher observation from the periodic scanner.
+        sqlx::query("UPDATE projects SET current_data=jsonb_set(current_data,'{data}',(current_data->'data') || $2::jsonb)
+            WHERE id=$1 AND current_data->>'fetched_at'=$3")
+            .bind(j.id).bind(json!({"embedding":vector,"embedding_model":version})).bind(serde_json::to_value(r.fetched_at)?.as_str()).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 pub async fn run(db: &PgPool, c: Llm, name: &str, retry: bool) -> Result<()> {
@@ -236,11 +278,11 @@ async fn run_queue(
         "another batch is active"
     );
     let mut q = load(&mut lock, &key, &c, poll.is_some()).await?;
+    if poll.is_some() {
+        control::register(&mut lock, name).await?;
+    }
     if retry {
-        for mut job in q.failed.drain(..) {
-            job.attempts = 0;
-            q.pending.push_back(job)
-        }
+        q.retry_failed();
         q.save(&mut lock, &key).await?;
     }
     tracing::info!(batch=name,total=q.total,done=q.done,model=%q.model,"local batch ready");
@@ -251,15 +293,23 @@ async fn run_queue(
         t
     });
     loop {
-        let Some(j) = q.pending.front().cloned() else {
+        let next = if timer.is_some() {
+            q.sync(&mut lock, &key, Event::Claim).await?
+        } else {
+            q.pending.front().cloned()
+        };
+        let Some(j) = next else {
             let Some(t) = &mut timer else { break };
-            t.tick().await;
-            q.discover(&mut lock, &key).await?;
+            tokio::select! {
+                _=t.tick()=>{ q.discover(&mut lock,&key).await?; }
+                _=tokio::time::sleep(Duration::from_secs(2))=>{}
+            }
             continue;
         };
-        sqlx::query("SELECT 1").execute(&mut lock).await?;
+        let started = std::time::Instant::now();
+        let upcoming = q.pending.iter().skip(1).take(7).cloned().collect();
         let result = q
-            .wait(&mut lock, &key, &mut timer, process(db, &c, &j))
+            .wait(&mut lock, &key, &mut timer, process(db, &c, &j, upcoming))
             .await?;
         if let Err(e) = &result {
             tracing::warn!(project=j.id,error=%e,"analysis incomplete");
@@ -268,16 +318,39 @@ async fn run_queue(
             streak = 0
         }
         q.finish(result.is_ok());
-        q.save(&mut lock, &key).await?;
+        let seconds = started.elapsed().as_secs_f64();
+        let delay = if streak > 0 && !q.pending.is_empty() {
+            (5u64 << streak.min(7)).min(600)
+        } else {
+            0
+        };
+        if timer.is_some() {
+            q.sync(
+                &mut lock,
+                &key,
+                Event::Finished {
+                    failure: result.as_ref().err().map(|e| match e.to_string().as_str() {
+                        "Ollama / chat" => "Ollama / chat",
+                        "Ollama / embed" => "Ollama / embed",
+                        _ => "PostgreSQL / snapshot",
+                    }),
+                    seconds: seconds + delay as f64,
+                },
+            )
+            .await?;
+        } else {
+            q.save(&mut lock, &key).await?;
+        }
         tracing::info!(
             batch = name,
             done = q.done,
+            seconds,
             remaining = q.pending.len(),
             failed = q.failed.len(),
             "saved progress"
         );
-        if streak > 0 && !q.pending.is_empty() {
-            let pause = tokio::time::sleep(Duration::from_secs((5u64 << streak.min(7)).min(600)));
+        if delay > 0 {
+            let pause = tokio::time::sleep(Duration::from_secs(delay));
             q.wait(&mut lock, &key, &mut timer, pause).await?;
         }
     }
@@ -383,6 +456,128 @@ mod tests {
             (q.total, q.done, q.pending.len(), q.failed.len()),
             (4, 3, 0, 1)
         );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn live_commands_survive_restart_and_protect_current(db: PgPool) -> Result<()> {
+        let c = crate::config::Config::load()?.llm;
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            add(&db, name, name).await?;
+        }
+        let mut conn = db.acquire().await?;
+        let key = "ollama-batch/live";
+        let mut q = load(&mut conn, key, &c, true).await?;
+        let [a, b, d, f] = [
+            q.pending[0].id,
+            q.pending[1].id,
+            q.pending[2].id,
+            q.pending[3].id,
+        ];
+        let mut failed = q.pending.pop_back().unwrap();
+        failed.attempts = 3;
+        q.failed.push(failed);
+        q.save(&mut conn, key).await?;
+        control::register(&mut conn, "live").await?;
+        assert_eq!(q.sync(&mut conn, key, Event::Claim).await?.unwrap().id, a);
+        sqlx::query("UPDATE batch_control SET priority=$1,retry=true,paused=true")
+            .bind(vec![d])
+            .execute(&db)
+            .await?;
+        q.sync(&mut conn, key, Event::Tick).await?;
+        assert_eq!(q.known(), [a, d, b, f]);
+        assert_eq!(q.pending[3].attempts, 0);
+        q.finish(true);
+        q.sync(
+            &mut conn,
+            key,
+            Event::Finished {
+                failure: None,
+                seconds: 2.0,
+            },
+        )
+        .await?;
+        let mut q = load(&mut conn, key, &c, true).await?;
+        control::register(&mut conn, "live").await?;
+        assert!(q.sync(&mut conn, key, Event::Claim).await?.is_none());
+        assert_eq!(q.known(), [a, d, b, f]);
+        sqlx::query("UPDATE batch_control SET paused=false")
+            .execute(&db)
+            .await?;
+        assert_eq!(q.sync(&mut conn, key, Event::Claim).await?.unwrap().id, d);
+        q.finish(false);
+        q.sync(
+            &mut conn,
+            key,
+            Event::Finished {
+                failure: Some("Ollama / chat"),
+                seconds: 5.0,
+            },
+        )
+        .await?;
+        let samples: Vec<f64> = sqlx::query_scalar("SELECT durations FROM batch_control")
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(samples, [-5.0, 2.0]);
+        assert_eq!(q.known(), [a, b, f, d]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn vector_window_is_pinned_and_reused(db: PgPool) -> Result<()> {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let mut c = crate::config::Config::load()?.llm;
+        c.base_url = server.uri();
+        c.models.clear();
+        c.model = "local".into();
+        c.embedding_model = "vectors".into();
+        c.enabled = true;
+        Mock::given(path("/api/tags")).respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"models":[{"name":"local","digest":"123"},{"name":"vectors","digest":"456"}]}))).mount(&server).await;
+        let value = json!({"inference":"a","unknown":"b","hypothesis":"c","checks":"d"});
+        Mock::given(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"message":{"content":value.to_string()}})),
+            )
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/embed"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"embeddings":[[1,2],[3,4]]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (a, r1) = add(&db, "first", "one").await?;
+        let (b, r2) = add(&db, "second", "two").await?;
+        add(&db, "second", "newer").await?;
+        let first = Job {
+            id: a,
+            run: r1,
+            attempts: 0,
+        };
+        let second = Job {
+            id: b,
+            run: r2,
+            attempts: 0,
+        };
+        process(&db, &c, &first, vec![second.clone()]).await?;
+        process(&db, &c, &second, vec![]).await?;
+        let rows=sqlx::query_as::<_,(i64,serde_json::Value)>("SELECT project_id,input FROM project_analyses WHERE task='embedding' ORDER BY project_id").fetch_all(&db).await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1["vector"], json!([1, 2]));
+        assert_eq!(rows[1].1["vector"], json!([3, 4]));
+        assert_eq!(rows[1].1["run_id"], r2);
+        let fresh: bool = sqlx::query_scalar(
+            "SELECT current_data->'data'->'embedding' IS NULL FROM projects WHERE id=$1",
+        )
+        .bind(b)
+        .fetch_one(&db)
+        .await?;
+        assert!(fresh);
         Ok(())
     }
 

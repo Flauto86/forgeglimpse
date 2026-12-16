@@ -18,6 +18,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 mod connections;
 mod login;
+mod queue;
 
 #[derive(Clone)]
 struct App {
@@ -114,6 +115,7 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/project/{id}", get(project))
         .route("/api/settings", post(settings))
         .merge(connections::router())
+        .merge(queue::router())
         .route("/api/watch", post(watch))
         .layer(middleware::from_fn(guard))
         .with_state(App {

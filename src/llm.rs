@@ -83,6 +83,7 @@ impl<'a> Api<'a> {
                 req = req.bearer_auth(key)
             }
         }
+        let started = std::time::Instant::now();
         let mut resp = req
             .send()
             .await
@@ -97,7 +98,22 @@ impl<'a> Api<'a> {
             );
             bytes.extend_from_slice(&b)
         }
-        Ok(serde_json::from_slice(&bytes)?)
+        let v: Value = serde_json::from_slice(&bytes)?;
+        if self.cfg.provider == "ollama" {
+            let ms = |k: &str| v[k].as_u64().map(|n| n / 1_000_000);
+            tracing::info!(
+                path,
+                model = body["model"].as_str(),
+                wall_ms = started.elapsed().as_millis() as u64,
+                total_ms = ms("total_duration"),
+                load_ms = ms("load_duration"),
+                prompt_ms = ms("prompt_eval_duration"),
+                generation_ms = ms("eval_duration"),
+                tokens = v["eval_count"].as_u64(),
+                "Ollama timings"
+            );
+        }
+        Ok(v)
     }
     async fn tags(&self) -> Result<Vec<Value>> {
         ensure!(self.cfg.provider == "ollama", "local Ollama only");
@@ -219,26 +235,50 @@ pub async fn embedding(c: &Llm, r: &mut RawProject) -> Result<()> {
     if c.provider != "ollama" || c.embedding_model.is_empty() {
         return Ok(());
     }
+    embeddings(c, std::slice::from_mut(r)).await
+}
+
+pub(crate) async fn embeddings(c: &Llm, projects: &mut [RawProject]) -> Result<()> {
+    ensure!(
+        (1..=8).contains(&projects.len()),
+        "invalid embedding batch size"
+    );
     let api = Api::new(c)?;
     let version = api.installed(&c.embedding_model).await?;
-    let input = format!("{} {} {}", r.name, r.data["description"], r.data["readme"])
-        .chars()
-        .take(1700)
-        .collect::<String>();
+    let inputs = projects
+        .iter()
+        .map(|r| {
+            format!("{} {} {}", r.name, r.data["description"], r.data["readme"])
+                .chars()
+                .take(1700)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    let input = if inputs.len() == 1 {
+        json!(inputs[0])
+    } else {
+        json!(inputs)
+    };
     let v = api
         .post(
             "/api/embed",
             &json!({"model":c.embedding_model,"input":input}),
         )
         .await?;
+    let vectors = v["embeddings"].as_array().context("missing vectors")?;
+    ensure!(vectors.len() == projects.len(), "wrong number of vectors");
+    let size = vectors[0].as_array().map_or(0, Vec::len);
     ensure!(
-        v["embeddings"][0]
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.len() <= 8192 && a.iter().all(Value::is_number)),
+        (1..=8192).contains(&size)
+            && vectors.iter().all(|v| v
+                .as_array()
+                .is_some_and(|a| a.len() == size && a.iter().all(Value::is_number))),
         "invalid vector"
     );
-    r.data["embedding"] = v["embeddings"][0].clone();
-    r.data["embedding_model"] = json!(version);
+    for (project, vector) in projects.iter_mut().zip(vectors) {
+        project.data["embedding"] = vector.clone();
+        project.data["embedding_model"] = json!(version);
+    }
     Ok(())
 }
 fn evidence(r: &RawProject) -> Value {

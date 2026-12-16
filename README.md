@@ -61,7 +61,7 @@ Saving a new or edited profile immediately checks the full catalog and queues a 
 
 ### Continuous Ollama analysis
 
-To check each new project once, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. See [queue controls](docs/configuration.md#continuous-local-analysis).
+To check each new project once, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. Open **AI queue** to pause after the current project, resume, prioritize a project or profile and retry failed jobs. The panel also shows throughput and estimated time remaining. See [queue controls](docs/configuration.md#continuous-local-analysis) and the [local model comparison](docs/ollama-benchmark.md).
 
 ### AI connections
 

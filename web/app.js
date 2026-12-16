@@ -38,11 +38,12 @@ document.querySelector("footer span").textContent="ForgeGlimpse · "+t("Moscow t
 document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · AGPL-3.0";
 const tabs = {
   projects: t("Projects","Проекты"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
-  clusters: t("Clusters","Кластеры"), settings: t("Settings","Настройки")
+  clusters: t("Clusters","Кластеры"), queue: t("AI queue","Очередь ИИ"), settings: t("Settings","Настройки")
 };
 const paths = {
   projects:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   watch:"M6 3h12v18l-6-4-6 4z",
+  queue:"M3 5h2m4 0h12M3 12h2m4 0h5M3 19h2m4 0h5m3-7 5 4-5 4z",
   compare:"M8 4H3v16h5M16 4h5v16h-5M12 2v20",
   clusters:"M10 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0M17 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0M11 7l-5 9M13 7l5 9M7 18h10",
   settings:"M3 7h5m4 0h9M3 17h10m4 0h4M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
@@ -206,6 +207,11 @@ function updateNav() {
     if(count)a.append(el("small","",num(count)));
     if(route()===id||route()==="project"&&id==="projects")a.setAttribute("aria-current","page");
     nav.append(a);
+  }
+  const active=nav.querySelector("[aria-current]");
+  if(active&&nav.scrollWidth>nav.clientWidth){
+    const a=active.getBoundingClientRect(), n=nav.getBoundingClientRect();
+    if(a.left<n.left||a.right>n.right)nav.scrollLeft+=a.left-n.left+(a.width-n.width)/2;
   }
 }
 const projectLink = p=>link("#project/"+p.id,p.name,"name");
@@ -422,7 +428,9 @@ async function detail(id,rev){
   const d=p.data,s=p.score,m=s.metrics;
   document.title=p.name+" · ForgeGlimpse";
   const back=routeFromDetail();
-  main.replaceChildren(el("div","gap",link(back,"← "+tabs[back.slice(1)])),title(p.name,el("div","flex",watch(p,true),link(p.url,[t("Open project","Открыть проект"),icon("arrow")],"btn primary"))));
+  const queueLink=link("#queue/"+p.id,[icon("queue"),tabs.queue],"btn");
+  queueLink.title=t("Find in queue and change priority","Найти в очереди и изменить приоритет");
+  main.replaceChildren(el("div","gap",link(back,"← "+tabs[back.slice(1)])),title(p.name,el("div","flex",watch(p,true),queueLink,link(p.url,[t("Open project","Открыть проект"),icon("arrow")],"btn primary"))));
   if(language==="en")main.append(reportNote());
   const overview=el("section","panel pad detail",
     el("div","row gap",el("div","flex",score(p),category(p),badge(srcName(p.source))),el("div","hint",t("Snapshot · ","Снимок · ")+date(p.last_seen))),
@@ -1335,8 +1343,184 @@ function settings(){
   main.oninput=()=>{dirty=true};
   if(state.runs.length)main.append(panel(t("Recent scans","Последние сканирования"),el("div","history",table([t("Started","Начало"),t("Finished","Завершение"),t("Status","Статус"),t("Projects","Проектов")],state.runs.map(run=>el("tr","",el("td","",date(run.started_at)),el("td","",date(run.finished_at)),el("td","",status(run.status)),el("td","",num(run.processed))))))));
 }
+let queueTimer,refreshQueue;
+function queueTime(seconds){
+  if(!Number.isFinite(seconds)||seconds<0)return "—";
+  if(seconds<60)return "< 1 "+t("min","мин");
+  const mins=Math.ceil(seconds/60), hours=Math.floor(mins/60);
+  const part=(n,unit)=>n?num(n)+" "+unit:"";
+  return [part(Math.floor(hours/24),t("d","дн")),part(hours%24,t("h","ч")),
+    hours<24?part(mins%60,t("min","мин")):""].filter(Boolean).join(" ");
+}
+function queueView(rev){
+  let data,request=0,sending=false,stale=false,failedOnly=false,offset=0,rowsKey,profilesKey;
+  const limit=10;
+  const statusBox=el("div","flex",badge(t("Loading…","Загрузка…")));
+  statusBox.setAttribute("role","status");
+  const warning=el("div","bad gap");
+  warning.setAttribute("role","alert");
+  warning.hidden=true;
+  const summaryBox=el("div"), current=el("div"), jobs=el("div");
+  const pause=button("",()=>send({action:data.paused?"resume":"pause"}),"primary");
+  const retry=button(t("Retry all failed","Повторить все с ошибками"),()=>send({action:"retry"}));
+  const profile=select([],"");
+  const boost=button(t("Move to front","В начало очереди"),()=>send({action:"profile",profile_id:profile.value}));
+  const target=/^#queue\/(\d+)$/.exec(location.hash)?.[1];
+  const query=input("search",target?"#"+target:"");
+  query.placeholder=t("Search by name or #ID","Поиск по названию или #ID");
+  query.setAttribute("aria-label",query.placeholder);
+  const waiting=button("",()=>choose(false)), failures=button("",()=>choose(true));
+  const prev=button("←",()=>{offset-=limit;drawJobs()},"",t("Previous page","Назад"));
+  const next=button("→",()=>{offset+=limit;drawJobs()},"",t("Next page","Далее"));
+  const range=el("span","hint");
+  const pages=el("div","row box",range,el("div","flex",prev,next));
+  const controls=el("div","box",
+    el("div","row gap",el("h2","",t("Review order","Порядок проверки")),retry),
+    el("div","flex queue-profile",el("label","",t("Profile priority · projects waiting","Приоритет профиля · проектов в ожидании"),profile),boost),
+    el("div","row box gap",el("div","flex",waiting,failures),el("div","search",icon("search"),query)),jobs,pages);
+  const area=el("div","queue",summaryBox,el("section","panel pad",current,controls));
+  area.hidden=pause.hidden=true;
+  main.append(title(tabs.queue,el("div","flex",statusBox,pause)),warning,area);
+  const locked=()=>!data?.online||stale||sending||data.commands>0;
+  function updateButtons(){
+    pause.disabled=locked();
+    retry.disabled=locked()||!data.failed;
+    boost.disabled=locked()||!profile.value;
+    for(const b of jobs.querySelectorAll("button"))b.disabled=locked();
+  }
+  profile.onchange=updateButtons;
+  query.oninput=()=>{offset=0;drawJobs()};
+  function choose(failed){
+    failedOnly=failed;
+    offset=0;
+    drawJobs();
+  }
+  function drawJobs(){
+    const all=failedOnly?data.failures:data.waiting;
+    const term=query.value.trim().toLowerCase();
+    const byNumber=/^#\d+$/.test(term);
+    const matches=all.map((p,i)=>({p,i})).filter(({p})=>byNumber?"#"+p.id===term:p.name.toLowerCase().includes(term));
+    offset=Math.max(0,Math.min(offset,Math.floor((matches.length-1)/limit)*limit));
+    const visible=matches.slice(offset,offset+limit);
+    waiting.textContent=t("Waiting","Ожидают")+" · "+num(data.waiting.length);
+    failures.textContent=t("Failed","Ошибки")+" · "+num(data.failed);
+    for(const tab of [waiting,failures]){
+      const active=(tab===failures)===failedOnly;
+      tab.classList.toggle("active",active);
+      tab.setAttribute("aria-pressed",String(active));
+    }
+    pages.hidden=matches.length<=limit;
+    range.textContent=num(offset+1)+"–"+num(offset+visible.length)+" / "+num(matches.length);
+    prev.disabled=!offset;
+    next.disabled=offset+limit>=matches.length;
+    const key=JSON.stringify([failedOnly,visible,term,data.current?.id]);
+    if(rowsKey===key)return;
+    rowsKey=key;
+    jobs.replaceChildren();
+    if(!visible.length){
+      const message=data.current&&term==="#"+data.current.id?t("Already in progress","Уже проверяется"):
+        term?t("No matches in this list","В этом списке совпадений нет"):
+        failedOnly?t("No failures","Нет ошибок"):t("No projects waiting","Нет ожидающих проектов");
+      jobs.append(el("p","muted",message));
+    }
+    for(const {p,i} of visible){
+      const move=t("Review next","Проверить следующим");
+      const action=failedOnly?null:i===0?badge(t("Next","Следующий"),"good"):
+        button(move,()=>send({action:"prioritize",project_id:p.id}),"",move+" · "+p.name);
+      jobs.append(el("div","queue-job",el("span","muted",num(i+1)),el("div","",projectLink(p),
+        p.attempts?el("div","hint",t("Attempts · ","Попыток · ")+num(p.attempts)):null),action));
+    }
+    updateButtons();
+  }
+  function draw(){
+    const d=data, running=d.online&&!d.paused;
+    area.hidden=pause.hidden=false;
+    warning.hidden=!stale;
+    pause.textContent=d.paused?t("Resume","Продолжить"):d.current?t("Pause after this project","Пауза после текущего проекта"):t("Pause","Пауза");
+    statusBox.replaceChildren(!d.online?badge(t("Worker offline","Обработчик недоступен"),"bad"):
+      d.paused?badge(d.current?t("Pausing after this project","Завершает проект перед паузой"):t("Paused","На паузе"),"warn"):
+      d.current?badge(t("Reviewing","Идёт проверка"),"good"):badge(d.pending?t("Waiting to start","Ожидание запуска"):t("Waiting for new projects","Ожидание новых проектов"),"info"));
+    if(d.online&&(sending||d.commands))statusBox.append(badge(t("Applying…","Применяем…")));
+    const stat=(label,value)=>el("div","stat",el("div","meta",label),el("strong","",value));
+    const progress=el("progress");
+    progress.setAttribute("aria-label",t("Reviewed","Проверено"));
+    progress.max=d.total||1;
+    progress.value=d.done;
+    summaryBox.replaceChildren(el("section","stats",
+      stat(t("Reviewed","Проверено"),num(d.done)+" / "+num(d.total)),
+      stat(t("Remaining incl. current","Осталось с текущим"),num(d.pending)),
+      stat(t("Projects per hour","Проектов в час"),num(d.rate_per_hour==null?null:Math.round(d.rate_per_hour*10)/10)),
+      stat(t("Estimated time left","Примерно осталось"),running&&d.pending?queueTime(d.eta_seconds):"—"),progress));
+    current.replaceChildren(el("div","row",el("h2","","Ollama · "+(d.model||"—")),
+      el("span","hint",t("Updated · ","Обновлено · ")+date(d.updated))));
+    if(d.embedding)current.append(el("p","hint",t("Embeddings · ","Векторная модель · ")+d.embedding));
+    if(d.current)current.append(el("div","flex queue-now",icon("clock"),d.online?t("Reviewing","На проверке"):t("Last active","Последний проект"),
+      projectLink(d.current),el("span","hint",t("Started · ","Начало · ")+date(d.current.started))));
+    if(!d.online)current.append(el("div","box",el("p","",t("Check the worker. If stopped, start it in the project directory.","Проверьте обработчик. Если он остановлен, запустите из папки проекта.")),
+      el("p","",el("code","","docker compose up -d --build ollama-batch")),
+      el("p","hint",t("Without Docker · ","Без Docker · "),el("code","","./forgeglimpse ollama-batch catalog --follow")),
+      el("p","hint","Windows · ",el("code","",".\\forgeglimpse.exe ollama-batch catalog --follow"))));
+    if(d.last_error){
+      const hint=t("Check the worker log, Ollama and the installed models.","Проверьте журнал обработчика, доступность Ollama и установленные модели.");
+      current.append(el("p","bad box",t("Last error · ","Последняя ошибка · ")+d.last_error+". "+hint));
+    }
+    const key=JSON.stringify(d.profiles);
+    if(key!==profilesKey){
+      const selected=profile.value;
+      profile.replaceChildren(new Option(t("Select a profile","Выберите профиль"),""));
+      for(const p of d.profiles)if(p.count)profile.add(new Option(p.title+" · "+num(p.count),p.id));
+      profile.value=selected;
+      if(profile.selectedIndex<0)profile.selectedIndex=0;
+      profilesKey=key;
+    }
+    drawJobs();
+    updateButtons();
+  }
+  async function send(body){
+    if(locked())return;
+    sending=true;
+    request++;
+    clearTimeout(queueTimer);
+    draw();
+    try{
+      const result=await api("queue",body);
+      if(!result.ok)throw Error(t("Command rejected","Команда отклонена"));
+      if(rev===revision)show(t("Command accepted","Команда принята")+(["pause","resume"].includes(body.action)?"":t(" · Projects — "," · Проектов — ")+num(result.count)));
+    }catch(e){
+      if(rev===revision)show(t("Could not change the queue. ","Не удалось изменить очередь. ")+e.message,true);
+    }finally{
+      if(rev===revision){sending=false;stale=true;poll()}
+    }
+  }
+  async function poll(){
+    if(sending||rev!==revision)return;
+    clearTimeout(queueTimer);
+    const id=++request;
+    try{
+      const result=await api("queue");
+      if(rev!==revision||id!==request)return;
+      if(!data&&target&&result.failures.some(p=>String(p.id)===target))failedOnly=true;
+      data=result;
+      stale=false;
+      draw();
+    }catch(e){
+      if(rev!==revision||id!==request)return;
+      stale=true;
+      warning.hidden=false;
+      warning.textContent=t("Could not refresh. Retrying in 5 s. ","Не удалось обновить. Повтор через 5 с. ")+e.message;
+      statusBox.replaceChildren(badge(t("No connection","Нет связи"),"bad"));
+      updateButtons();
+    }finally{
+      if(rev===revision&&id===request)queueTimer=setTimeout(poll,5000);
+    }
+  }
+  refreshQueue=poll;
+  poll();
+}
 async function render(){
   if(!state)return;
+  clearTimeout(queueTimer);
+  refreshQueue=null;
   clearTimeout(firstScanTimer);
   clearTimeout(searchTimer);
   const rev=++revision;
@@ -1355,6 +1539,7 @@ async function render(){
     switch(tab){
       case "watch":list(true);break;
       case "clusters":clusters();break;
+      case "queue":queueView(rev);break;
       case "compare":compare();break;
       case "settings":settings();break;
       default:list(false);
@@ -1364,6 +1549,7 @@ async function render(){
 let dirty=false,unsavedModels=false;
 window.addEventListener("beforeunload",e=>{if(dirty||unsavedModels){e.preventDefault();e.returnValue=true}});
 refreshButton.onclick=()=>{
+  if(refreshQueue)return refreshQueue();
   if((!dirty&&!unsavedModels)||confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){dirty=unsavedModels=false;reload()}
 };
 window.addEventListener("hashchange",()=>{
