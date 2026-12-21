@@ -4,6 +4,7 @@ mod growth;
 pub mod http;
 pub mod llm;
 pub mod model;
+pub mod radar;
 pub mod readmes;
 pub mod sandbox;
 pub mod scan;

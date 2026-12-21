@@ -386,6 +386,7 @@ impl SourceCollector for Github {
                 "updated",
                 format!("stars:>=5 pushed:>={}", now - Duration::days(3)),
             ),
+            "monitor" => ("updated", String::new()),
             "first" => ("updated", "stars:1..5".into()),
             _ => ("stars", String::new()),
         };

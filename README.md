@@ -81,6 +81,18 @@ To customize path hints, create a local `config/path-signals.json` such as `{"st
 
 Profiles imported as JSON may include a `rules` array. For example, `[{"label":"Database backup","all":[["sqlite","postgres"],["backup"]],"none":["mock"],"adapt":false}]` requires a database term and a backup term. Use `adapt: true` for reusable components. Review the matched terms, source and license in the project view.
 
+### Alternatives and architecture in beta.10
+
+Open **Alternatives** to review discovery tools and components. ForgeGlimpse indexes descriptions, topics, README files and guides in the background, then rotates public queries across enabled sources. Expand **Open source discovery and monitoring** to see gaps and retries or pause searches. Your personal profiles and watchlist are unchanged.
+
+* Filter discoveries and changes over 7 or 30 days. The weekly list suggests up to five features to test. README claims need verification.
+* Open **Compare measurements** to choose the same profiles and dates for both tools. ForgeGlimpse calculates local counts. Run the other tool separately and record the observed results and evidence. Leave unknown fields blank.
+* Record decisions and reasons per project or feature. Use the bookmark for watchlist subscriptions.
+
+Expand **Architecture analysis** on a project to inspect likely layers, entry points, dependencies and file relationships. Open a numbered reference to see the saved source lines. For GitHub use **Collect architecture files**, then **Refresh analysis** after collection. Active GitHub alternatives get priority automatically. Static analysis runs locally without Ollama or executing project code. Archived files can span revisions.
+
+Back up PostgreSQL, configuration and the encryption key. Update the app and worker together with existing volumes and queue name. Migrations 0014–0016 run automatically on startup.
+
 ### Upgrading to beta.9
 
 Migrations 0011–0013 run on startup. The continuous worker automatically revisits missing parts of older local analyses when enough new evidence is available. Large archives can generate a backlog. Use **AI queue** to see the reason and pause or resume.

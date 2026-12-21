@@ -117,6 +117,20 @@ Review tasks coalesce by project. A successful section is cached by revision acr
 
 `GET /api/catalog?q=audio%20rust&page=0&page_size=25` searches the full local catalog, with zero-based pages up to 100 rows each. Matching is case-insensitive and literal. All distinct whitespace-separated terms (up to 16, 256 characters total) must occur in the same project, possibly in separate fields or archived documents. PostgreSQL refreshes search text in the same transaction as inserts, edits and deletions. Profile titles are looked up live. The web app uses `/api/state?compact=true` for navigation and requests individual pages. The previous full state endpoint can now return large responses.
 
+## Alternatives
+
+The built-in profile starts after setup and local indexing. It runs once on first activation and after each scheduled scan. Each enabled adapter receives one rotating public phrase with a limit of 30 results or the lower configured per-source limit. GitHub uses recent updates without a star threshold. Feed adapters filter the available entries. API and feed limits prevent exhaustive coverage. A partial response keeps its results and retries the same phrase. Delays start at 15 minutes and double up to 8 hours. The source panel shows the latest 30 gaps.
+
+Pause the profile on **Alternatives** to stop new targeted searches and automatic collection requests. Existing jobs finish. Local indexing and ordinary scans continue. Targeted discovery does not call cloud models or send Telegram notifications. A running local follow queue prioritizes pending alternatives after manual choices and growth picks. Rejection at project level excludes the project from automated follow-up by this profile. Ordinary discovery and explicit bookmarks remain independent.
+
+The index uses multilingual text rules. It keeps original detection dates and event history when a match disappears. GitHub fork links need parent metadata. Archival and resumption require explicit state changes. There is no inference from silence. Two old GitHub candidates can be revisited within the normal scan budget. Other sources update when observed again.
+
+Measurements use the union of selected current profile matches or the whole catalog and a rolling 7 or 30 days ending at preview time. Local unique projects are counted by first observation. Interesting and Using count as useful among all current marks. Delay is the mean from known valid creation dates to first observation. Supply raw pre-deduplication totals, API calls, elapsed seconds and peak MiB from a separate measurement if available. Candidate figures and evidence are entered manually. The latest ten snapshots per selection are displayed locally. No private profile is sent to a candidate.
+
+## Architecture analysis
+
+The report inspects up to 4,000 indexed paths and 24 latest saved files, up to 98,304 characters per file. GitHub architecture collection prioritizes manifests, entry points, handlers, storage and workers, up to 12 source or configuration files and eight secondary documents plus the main README. It shares the existing host quotas and retry schedule. Selection is bounded and can miss modules. Review file references and verify runtime behavior separately.
+
 ## GitHub growth
 
 Open **Growth** or read `GET /api/growth`. For each of 7 and 30 days, the app ranks positive absolute and percentage star gains, commits on the default branch and newly created PRs of all states. The last observation must be at most seven days old. For stars, the nearest baseline can be up to 15 minutes newer or 1 day (weekly) or 3 days (monthly) older than the target. A zero baseline excludes percentage growth. Each row shows actual dates.

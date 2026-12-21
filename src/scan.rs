@@ -1,5 +1,6 @@
 pub mod activity;
 mod details;
+pub mod monitor;
 pub mod profiles;
 use crate::{
     config::{Config, Profile},
@@ -134,6 +135,11 @@ async fn github(
         // Revisit recent candidates, even when they have left the discovery window.
         let previous:Vec<String>=sqlx::query_scalar("SELECT name FROM projects WHERE current_data->>'source'='github' AND last_seen<now()-interval '20 hours' ORDER BY (score->>'total')::int DESC,last_seen LIMIT 3").fetch_all(db).await?;
         names.extend(previous);
+        // Rotate two unpinned alternatives within the ordinary per-source budget.
+        let follow: Vec<String> = sqlx::query_scalar("SELECT substring(p.canonical from 20) FROM radar_projects r JOIN projects p ON p.id=r.project_id
+            WHERE coalesce((SELECT value='true' FROM settings WHERE key='radar_enabled'),true) AND NOT EXISTS (SELECT FROM radar_latest l WHERE l.project_id=p.id AND l.feature='' AND l.decision='reject') AND p.canonical LIKE 'https://github.com/%' AND NOT EXISTS (SELECT FROM watchlist w WHERE w.canonical=p.canonical)
+            ORDER BY p.last_seen,p.id LIMIT 2").fetch_all(db).await?;
+        names.extend(follow);
         let fresh: Vec<_> = rows
             .iter()
             .filter_map(|r| store::repo(&r.name).ok())

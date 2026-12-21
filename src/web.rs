@@ -16,12 +16,15 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+mod architecture;
 mod catalog;
 mod connections;
 mod diagnostics;
 mod growth;
 mod login;
+mod monitor;
 mod queue;
+mod radar;
 mod recommend;
 
 #[derive(Clone)]
@@ -96,7 +99,13 @@ pub fn router(db: PgPool, c: Config) -> Router {
                         "\n",
                         include_str!("../web/diagnostics.css"),
                         "\n",
-                        include_str!("../web/recommend.css")
+                        include_str!("../web/recommend.css"),
+                        "\n",
+                        include_str!("../web/architecture.css"),
+                        "\n",
+                        include_str!("../web/radar.css"),
+                        "\n",
+                        include_str!("../web/monitor.css")
                     ),
                 )
             }),
@@ -116,7 +125,13 @@ pub fn router(db: PgPool, c: Config) -> Router {
                         "\n",
                         include_str!("../web/recommend.js"),
                         "\n",
-                        include_str!("../web/diagnostics.js")
+                        include_str!("../web/diagnostics.js"),
+                        "\n",
+                        include_str!("../web/architecture.js"),
+                        "\n",
+                        include_str!("../web/radar.js"),
+                        "\n",
+                        include_str!("../web/monitor.js")
                     ),
                 )
             }),
@@ -133,6 +148,9 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/project/{id}", get(project))
         .route("/api/project/{id}/documents/{doc}", get(document))
         .route("/api/settings", post(settings))
+        .merge(architecture::router())
+        .merge(radar::router())
+        .merge(monitor::router())
         .merge(catalog::router())
         .merge(diagnostics::router())
         .merge(recommend::router())
@@ -309,7 +327,7 @@ async fn state(
             .await?;
     let clusters=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(c) FROM active_clusters c ORDER BY first_seen DESC,cardinality(projects) DESC LIMIT 300").fetch_all(db).await?;
     let runs = sqlx::query_scalar::<_, Value>(
-        "SELECT to_jsonb(r)-'run_key' FROM scan_runs r ORDER BY started_at DESC LIMIT 20",
+        "SELECT to_jsonb(r)-'run_key' FROM scan_runs r WHERE run_key NOT LIKE 'profile-radar-auto-%' ORDER BY started_at DESC LIMIT 20",
     )
     .fetch_all(db)
     .await?;
@@ -504,6 +522,8 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     store::rematch(&mut tx, &c.effective(&db).await?).await?;
     tx.commit().await?;
     let jobs = tokio::spawn(scan::profiles::worker(db.clone(), c.clone()));
+    let indexer = tokio::spawn(crate::radar::worker(db.clone()));
+    let monitor = tokio::spawn(scan::monitor::worker(db.clone(), c.clone()));
     let scanner = tokio::spawn(schedule(db.clone(), c.clone()));
     let readmes = tokio::spawn(crate::readmes::worker(db.clone(), c.clone()));
     let activity = tokio::spawn(scan::activity::worker(db.clone(), c.clone()));
@@ -514,6 +534,10 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     axum::serve(listener, router(db.clone(), c))
         .with_graceful_shutdown(shutdown())
         .await?;
+    monitor.abort();
+    let _ = monitor.await;
+    indexer.abort();
+    let _ = indexer.await;
     activity.abort();
     let _ = activity.await;
     jobs.abort();

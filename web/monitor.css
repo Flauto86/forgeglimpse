@@ -1,0 +1,14 @@
+.monitor summary,.trial summary {cursor:pointer;font-weight:650}
+.monitor .matrix,.trial .matrix {max-width:100%;overflow:auto;margin:12px 0}
+.monitor td,.trial td {overflow-wrap:anywhere}
+.monitor tr td:first-child {font-weight:600}
+.trial {min-width:0;overflow-wrap:anywhere}
+.trial .matrix td,.trial .matrix th {min-width:112px;padding:8px}
+.trial .matrix input {width:100%;min-width:78px;max-width:150px}
+.trial .matrix td:first-child {min-width:135px}
+.trial .scope-list {display:flex;flex-wrap:wrap;gap:8px 18px;padding:10px 0;max-height:180px;overflow:auto}
+.trial .scope-list label {display:flex;align-items:center;gap:6px}
+.trial textarea {min-height:60px;width:100%;margin:6px 0}
+.trial .good {color:var(--green)}
+.trial .trial-row {border-top:1px solid var(--line);padding:8px 0}
+@media(max-width:650px){.monitor .matrix table {min-width:640px}.trial .matrix table {min-width:460px}}

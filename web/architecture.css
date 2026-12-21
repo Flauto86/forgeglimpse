@@ -1,0 +1,15 @@
+.architecture {overflow-wrap:anywhere}
+.architecture>summary {font-size:18px}
+.arch-body {display:grid;gap:10px;margin-top:14px;grid-template-columns:minmax(0,1fr)}
+.arch-body>.box {margin-top:4px}
+.arch-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px;margin-top:12px}
+.arch-grid>section {background:var(--light);padding:12px 14px;border-radius:10px;min-width:0}
+.arch-grid h3 {font-size:15px;color:var(--green)}
+.arch-signal {display:grid;gap:3px;margin-top:9px;font-size:14px}
+.arch-ref {font-size:13px;min-width:0}
+.arch-ref summary {font-weight:500}
+.arch-ref pre {max-height:220px;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+.arch-ref mark {background:#ffecad;color:var(--ink)}
+.arch-edge {padding:9px 0;border-bottom:1px solid var(--line);display:grid;gap:5px}
+.arch-edge:last-child {border-bottom:0}
+.arch-edge code {font-size:14px}

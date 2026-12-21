@@ -37,10 +37,11 @@ main.firstElementChild.textContent=t("Loading projects…","Загружаем �
 document.querySelector("footer span").textContent="ForgeGlimpse · "+t("Moscow time · A dash means no data yet","Время московское · Прочерк означает, что данных пока нет");
 document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · AGPL-3.0";
 const tabs = {
-  projects: t("Projects","Проекты"), recommend:t("Recommendations","Рекомендации"), growth: t("Growth","Рост"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
+  projects: t("Projects","Проекты"), recommend:t("Recommendations","Рекомендации"), growth: t("Growth","Рост"), radar:t("Alternatives","Аналоги"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
   clusters: t("Clusters","Кластеры"), queue: t("AI queue","Очередь ИИ"), settings: t("Settings","Настройки")
 };
 const paths = {
+  radar:"M12 2a10 10 0 1 0 10 10M12 6a6 6 0 1 0 6 6M12 12l9-9M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
   projects:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   recommend:"M12 2l2.9 6.2L22 9.3l-5.2 5.1 1.2 7.1-6-3.4-6 3.4 1.2-7.1L2 9.3l7.1-1.1z",
   growth:"M3 18l6-7 4 4 8-10M14 5h7v7",
@@ -574,7 +575,8 @@ async function detail(id,rev){
     el("td","",date(x.fetched_at)),el("td","",num(x.stars)),el("td","",num(total(x))),
     el("td","",categoryName(x.score?.category)||"—"),el("td","",x.score?.reasons?el("details","",el("summary","",t("Reasons","Причины")),bullets(x.score.reasons)):"—")
   )));
-  main.append(overview,...(response.tree||response.documents?.length?[documentPanel(id,response)]:[]),el("div","grid detail",rationale,usefulness),
+  const architecture=architecturePanel(p,rev);
+  main.append(...(location.hash.startsWith("#architecture/")?[architecture,overview]:[overview,architecture]),...(response.tree||response.documents?.length?[documentPanel(id,response)]:[]),el("div","grid detail",rationale,usefulness),
     panel(t("History","История наблюдений"),el("div","grid box",chart(history,t("Stars","Звёзды"),x=>x.stars),chart(history,t("Score","Оценка"),total)),el("div","history",historyTable)));
   const qualityLabel={
     insufficient:t("Insufficient evidence · generation skipped","Недостаточно данных · без генерации"),
@@ -1681,11 +1683,12 @@ async function render(){
   if(!state.setup_complete){wizard();return}
   updateNav();
   try{
-    if(tab==="project"&&/^#project\/\d+$/.test(location.hash)){
+    if(/^#(?:project|architecture)\/\d+$/.test(location.hash)){
       await detail(Number(location.hash.split("/")[1]),rev);return;
     }
     previousTab=Object.hasOwn(tabs,tab)?tab:"projects";
     switch(tab){
+      case "radar":await radarView(rev);break;
       case "watch":list(true);break;
       case "recommend":await recommendView(rev);break;
       case "growth":await growthView(rev);break;

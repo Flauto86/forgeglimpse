@@ -4,7 +4,7 @@ members = ["."]
 
 [package]
 name = "forgeglimpse"
-version = "0.1.0-beta.9"
+version = "0.1.0-beta.10"
 license = "AGPL-3.0-only"
 description = "Local open-source discovery and evidence-based project monitoring"
 repository = "https://github.com/Flauto86/forgeglimpse"

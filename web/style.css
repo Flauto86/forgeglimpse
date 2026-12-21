@@ -39,7 +39,7 @@ header {background:white;border-bottom:1px solid var(--line)}
 .tools select {font-weight:600;padding-inline:9px;color:var(--dim)}
 .logo {gap:10px;font-size:23px;font-weight:700;color:var(--ink);letter-spacing:-.8px}
 .logo:hover,nav a:hover {text-decoration:none}
-nav {gap:clamp(14px,2.3vw,36px);flex:1;overflow:auto;scrollbar-width:thin}
+nav {gap:clamp(12px,1.3vw,24px);flex:1;overflow:auto;scrollbar-width:thin}
 nav a {gap:7px;min-height:72px;font-size:14px;font-weight:600;white-space:nowrap;color:var(--dim);border-bottom:3px solid transparent;padding:3px 0 0}
 nav a:hover,nav a[aria-current] {color:var(--green);border-color:var(--green)}
 nav small {background:#e9efed;border-radius:6px;padding:1px 6px;font-size:12px}
@@ -152,7 +152,7 @@ dd {font-weight:600;margin-top:2px}
 ul {padding-left:20px;margin:8px 0}
 li+li {margin-top:6px}
 li::marker {color:var(--green)}
-summary {color:var(--green);font-weight:600}
+summary {color:var(--green);font-weight:600;overflow-wrap:anywhere}
 details+details {margin-top:12px}
 .history {max-height:330px;margin-top:16px}
 .chart {width:100%;display:block;max-height:190px;overflow:visible;margin:14px 0 4px}
@@ -216,7 +216,7 @@ legend {font-weight:600;font-size:14px;padding:0 6px}
 .edit {scroll-margin-bottom:100px}
 .edit input,.edit textarea,.edit button {scroll-margin-bottom:110px}
 .review-note {display:block;margin-top:3px}
-@media(max-width:1560px){
+@media(max-width:1650px){
   .top {gap:15px;flex-wrap:wrap;padding-top:12px}
   .top:has(nav[hidden]) {padding-bottom:12px}
   nav {order:3;flex-basis:100%;gap:clamp(14px,2vw,30px)}

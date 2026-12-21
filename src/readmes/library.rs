@@ -26,6 +26,40 @@ pub(crate) async fn archive(
     Ok(())
 }
 
+// None selects the active alternatives only. Explicit requests can also
+// inspect an ordinary project. Leave active host leases and retry times intact.
+pub(crate) async fn architecture(db: &PgPool, id: Option<i64>) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("INSERT INTO readme_hosts(site) VALUES('github.com'),('api.github.com') ON CONFLICT DO NOTHING").execute(&mut *tx).await?;
+    let targets:Vec<i64>=sqlx::query_scalar("SELECT p.id FROM projects p LEFT JOIN radar_projects r ON r.project_id=p.id
+        WHERE p.canonical LIKE 'https://github.com/%' AND (p.id=$1 OR ($1 IS NULL AND r.active AND
+        NOT EXISTS (SELECT FROM radar_latest l WHERE l.project_id=p.id AND l.feature='' AND l.decision='reject')))")
+        .bind(id).fetch_all(&mut *tx).await?;
+    if !targets.is_empty() {
+        // The initial library backfill can already contain thousands of trees.
+        // Promote its existing rows without resetting a rate limit or lease.
+        sqlx::query("UPDATE library_jobs SET architecture_requested=true,priority=-1,etag=NULL
+            WHERE project_id=ANY($1) AND path='' AND due IS NOT NULL AND NOT architecture_requested")
+            .bind(&targets).execute(&mut *tx).await?;
+        sqlx::query("UPDATE readme_jobs SET priority=0 WHERE project_id=ANY($1) AND due IS NOT NULL AND priority>0")
+            .bind(&targets).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO readme_jobs(project_id,site,priority,revision)
+            SELECT id,'github.com',0,coalesce(current_data->'data'->>'pushed_at',current_data->'data'->>'updated_at') FROM projects WHERE id=ANY($1)
+            ON CONFLICT(project_id) DO UPDATE SET priority=0,state='pending',failures=0,due=now(),revision=excluded.revision
+            WHERE readme_jobs.due IS NULL AND (excluded.revision IS DISTINCT FROM readme_jobs.revision
+             OR readme_jobs.checked_at<now()-interval '7 days')")
+            .bind(&targets).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO library_jobs(project_id,site,priority,architecture_requested,revision)
+            SELECT id,'api.github.com',-1,true,coalesce(current_data->'data'->>'pushed_at',current_data->'data'->>'updated_at') FROM projects WHERE id=ANY($1)
+            ON CONFLICT(project_id,path) DO UPDATE SET priority=-1,architecture_requested=true,revision=excluded.revision,state='pending',failures=0,due=now(),etag=NULL
+            WHERE library_jobs.due IS NULL AND ($2 OR NOT library_jobs.architecture_requested OR library_jobs.revision IS DISTINCT FROM excluded.revision
+                OR library_jobs.checked_at<now()-interval '7 days')")
+            .bind(&targets).bind(id.is_some()).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn enqueue_library(db: &PgPool) -> Result<(i64, i64)> {
     super::enqueue(db).await?;
     let mut tx = db.begin().await?;
@@ -71,6 +105,7 @@ pub async fn enqueue_library(db: &PgPool) -> Result<(i64, i64)> {
 
 #[derive(sqlx::FromRow)]
 struct Task {
+    architecture_requested: bool,
     project_id: i64,
     site: String,
     canonical: String,
@@ -155,7 +190,7 @@ fn signals<'a>(p: &str, rules: &'a PathSignals) -> Vec<&'a str> {
         .map(|(label, _)| label.as_str())
         .collect()
 }
-fn file_kind(p: &str, signal: bool) -> Option<(&'static str, u8)> {
+fn file_kind(p: &str, signal: bool, deep: bool) -> Option<(&'static str, u8)> {
     let name = p.rsplit('/').next()?;
     if p.split('/').any(|s| {
         matches!(
@@ -173,12 +208,114 @@ fn file_kind(p: &str, signal: bool) -> Option<(&'static str, u8)> {
     }) {
         return None;
     }
+    if deep
+        && matches!(
+            p,
+            "cargo.toml"
+                | "pubspec.yaml"
+                | "package.json"
+                | "pyproject.toml"
+                | "go.mod"
+                | "pom.xml"
+                | "composer.json"
+                | "gemfile"
+                | "requirements.txt"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "dockerfile"
+                | "compose.yaml"
+                | "compose.yml"
+                | "docker_compose.yml"
+                | "docker_compose.yaml"
+        )
+    {
+        return Some(("source", 0));
+    }
+    if deep
+        && matches!(
+            p,
+            "src/main.rs"
+                | "src/lib.rs"
+                | "src/index.ts"
+                | "src/index.js"
+                | "src/main.ts"
+                | "src/main.py"
+                | "main.py"
+                | "app.py"
+                | "main.go"
+                | "index.js"
+                | "server.js"
+                | "manage.py"
+                | "program.cs"
+                | "index.ts"
+                | "src/app.ts"
+        )
+    {
+        return Some(("source", 1));
+    }
+    if deep
+        && let Some((stem, ext)) = name.rsplit_once('.')
+        && matches!(
+            ext,
+            "py" | "go"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "cs"
+                | "rs"
+                | "kt"
+                | "java"
+                | "rb"
+                | "php"
+                | "dart"
+                | "swift"
+        )
+        && matches!(
+            stem,
+            "routes"
+                | "router"
+                | "api"
+                | "db"
+                | "database"
+                | "models"
+                | "storage"
+                | "worker"
+                | "jobs"
+                | "tasks"
+                | "queue"
+                | "urls"
+                | "views"
+                | "app"
+                | "main"
+                | "server"
+                | "index"
+                | "cli"
+                | "lib"
+                | "web"
+                | "repository"
+                | "service"
+                | "controller"
+                | "handlers"
+                | "store"
+                | "schema"
+                | "pipeline"
+        )
+    {
+        return Some(("source", 2));
+    }
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     if matches!(ext, "md" | "rst" | "mdx" | "txt" | "adoc" | "markdown" | "") {
         let base = name.split('.').next()?;
         if !p.contains('/') && matches!(name, "readme.md" | "readme.rst" | "readme" | "readme.txt")
         {
             return Some(("root", 0));
+        }
+        if matches!(
+            base,
+            "architecture" | "design" | "system_design" | "overview"
+        ) {
+            return Some(("guide", 0));
         }
         if base.starts_with("readme") {
             return Some(("guide", if signal { 0 } else { 4 }));
@@ -200,7 +337,6 @@ fn file_kind(p: &str, signal: bool) -> Option<(&'static str, u8)> {
                 | "quickstart"
                 | "model_card"
                 | "dataset_card"
-                | "architecture"
                 | "getting_started"
         ) {
             return Some(("guide", 2));
@@ -249,7 +385,7 @@ struct Tree {
     summary: Value,
     files: Vec<Selection>,
 }
-fn analyze(v: &Value, more: bool, rules: &PathSignals) -> Option<Tree> {
+fn analyze(v: &Value, more: bool, rules: &PathSignals, deep: bool) -> Option<Tree> {
     let rows = v.as_array().or_else(|| v["tree"].as_array())?;
     let mut files = vec![];
     let mut examples = vec![];
@@ -277,7 +413,7 @@ fn analyze(v: &Value, more: bool, rules: &PathSignals) -> Option<Tree> {
         if !tags.is_empty() && examples.len() < 100 {
             examples.push(json!({"path":path,"tags":tags}))
         }
-        let Some((kind, rank)) = file_kind(&p, !tags.is_empty()) else {
+        let Some((kind, rank)) = file_kind(&p, !tags.is_empty(), deep) else {
             continue;
         };
         if row["size"].as_u64().is_some_and(|s| s > 524288) {
@@ -319,7 +455,7 @@ fn analyze(v: &Value, more: bool, rules: &PathSignals) -> Option<Tree> {
     files.retain(|f| {
         if f.kind == "source" {
             code += 1;
-            code <= 3
+            code <= if deep { 12 } else { 3 }
         } else if f.kind == "root" {
             true
         } else {
@@ -487,7 +623,7 @@ async fn fetch(http: &Client, t: &Task, url: Url, rules: &PathSignals) -> Respon
         out.tree = serde_json::from_slice(&bytes).ok().and_then(|v: Value| {
             let partial =
                 more || (t.site == "gitlab.com" && v.as_array().is_some_and(|a| a.len() == 100));
-            analyze(&v, partial, rules)
+            analyze(&v, partial, rules, t.architecture_requested)
         });
         out.status = match &out.tree {
             Some(tr) if tr.summary["incomplete"] == true => "partial",
@@ -608,7 +744,7 @@ pub(super) async fn step(
     // The same lease is used by readmes and the supplementary worker. Don't
     // spend GitLab's limited budget on secondary docs ahead of pending READMEs.
     let next = sqlx::query_as::<_, Task>(
-        "SELECT j.project_id,j.site,j.path,j.kind,j.priority,j.failures,j.blob,j.etag,p.canonical
+        "SELECT j.project_id,j.site,j.path,j.kind,j.priority,j.failures,j.blob,j.etag,p.canonical,j.architecture_requested
         FROM readme_hosts h JOIN library_jobs j USING(site) JOIN projects p ON p.id=j.project_id
         WHERE h.site=$1 AND h.available_at<=now() AND j.due<=now()
         AND ($1<>'api.github.com' OR (SELECT count(*) FROM library_jobs recent
@@ -648,6 +784,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     fn task() -> Task {
         Task {
+            architecture_requested: false,
             project_id: 1,
             site: "api.github.com".into(),
             canonical: "https://github.com/owner/repo".into(),
@@ -685,6 +822,53 @@ mod tests {
         assert!(codeberg_rename(&file, "/api/v1/repos/new/repo/raw/docs/a.md").is_some());
         assert!(codeberg_rename(&file, "/api/v1/repos/new/repo/raw/docs/b.md").is_none());
     }
+    #[sqlx::test]
+    async fn promote_existing_tree_without_resetting_backoff(db: PgPool) -> Result<()> {
+        super::super::tests::seed(&db, "https://github.com/owner/repo").await?;
+        enqueue_library(&db).await?;
+        let (id,due):(i64,chrono::DateTime<Utc>)=sqlx::query_as("UPDATE library_jobs SET priority=3,due=now()+interval '1 hour' WHERE path='' RETURNING project_id,due").fetch_one(&db).await?;
+        architecture(&db, Some(id)).await?;
+        let r:(bool,i32,chrono::DateTime<Utc>)=sqlx::query_as("SELECT architecture_requested,priority,due FROM library_jobs WHERE project_id=$1 AND path=''").bind(id).fetch_one(&db).await?;
+        assert_eq!(r, (true, -1, due));
+        Ok(())
+    }
+    #[test]
+    fn architecture_sample_is_bounded_and_opt_in() {
+        let paths = [
+            "Cargo.toml",
+            "src/main.rs",
+            "src/db.rs",
+            "src/api.rs",
+            "src/worker.rs",
+            "src/routes.rs",
+            "src/web.rs",
+            "src/views.rs",
+            "src/tasks.rs",
+            "src/cli.rs",
+            "src/schema.rs",
+            "src/store.rs",
+            "src/storage.rs",
+            "vendor/main.rs",
+            ".env",
+            "secrets.json",
+        ];
+        let tree = json!({"tree":paths.map(|path|json!({"type":"blob","path":path,"sha":"a".repeat(40)}))});
+        let rules = PathSignals::new();
+        assert!(
+            analyze(&tree, false, &rules, false)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        let sample = analyze(&tree, false, &rules, true).unwrap();
+        assert_eq!(sample.files.len(), 12);
+        for path in ["Cargo.toml", "src/main.rs", "src/api.rs", "src/db.rs"] {
+            assert!(sample.files.iter().any(|f| f.path == path));
+        }
+        assert!(sample.files.iter().all(|f| !f.path.starts_with("vendor/")
+            && !f.path.contains(".env")
+            && !f.path.contains("secrets")));
+    }
     #[test]
     fn recursive_inventory_checks_all_paths_and_bounds_review() {
         let mut files = vec![json!({"type":"blob","path":"src/a.rs"}); 4100];
@@ -707,7 +891,13 @@ mod tests {
             ("hardware".into(), vec!["sensor".into()]),
             ("storage".into(), vec!["disk_io".into()]),
         ]);
-        let tree = analyze(&json!({"truncated":true,"tree":files}), false, &rules).unwrap();
+        let tree = analyze(
+            &json!({"truncated":true,"tree":files}),
+            false,
+            &rules,
+            false,
+        )
+        .unwrap();
         assert_eq!(tree.summary["incomplete"], true);
         assert_eq!(tree.summary["paths_limited"], true);
         assert_eq!(tree.summary["signals"]["storage"], 1);
@@ -790,7 +980,7 @@ mod tests {
                 .execute(&db)
                 .await?;
             let mut out = Response::new("ready");
-            out.tree = analyze(&tree, false, &PathSignals::new());
+            out.tree = analyze(&tree, false, &PathSignals::new(), false);
             finish(&db, &t, out).await?;
             let n: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM library_jobs WHERE kind='guide' AND due IS NOT NULL",

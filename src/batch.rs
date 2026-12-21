@@ -138,6 +138,16 @@ impl Queue {
             .into_iter()
             .map(|p| p.id)
             .collect();
+        let alternatives: Vec<i64> = sqlx::query_scalar(
+            "SELECT project_id FROM radar_projects
+            WHERE active AND NOT (project_id=ANY($1)) AND NOT EXISTS (SELECT FROM radar_latest l
+            WHERE l.project_id=radar_projects.project_id AND l.feature='' AND l.decision='reject')
+            ORDER BY kind='direct' DESC,first_seen DESC,project_id",
+        )
+        .bind(&self.growth)
+        .fetch_all(&mut *db)
+        .await?;
+        self.growth.extend(alternatives);
         self.reorder = true;
         Ok(())
     }
