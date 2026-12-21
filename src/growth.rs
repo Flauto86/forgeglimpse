@@ -31,6 +31,9 @@ pub(crate) struct Rankings {
     as_of: Option<Stamp>,
     oldest: Option<Stamp>,
     coverage: usize,
+    activity_count: usize,
+    activity_fresh: usize,
+    activity_latest: Option<Stamp>,
     lists: Vec<List>,
     pub picks: Vec<Pick>,
 }
@@ -170,11 +173,23 @@ fn build(samples: &[Sample], now: Stamp, limit: usize, oldest: Option<Stamp>) ->
         .collect::<Vec<_>>();
     let cutoff = now - Duration::days(7);
     let mut coverage = 0;
+    let mut activity_count = 0;
+    let mut activity_fresh = 0;
+    let mut activity_latest = None;
     for group in samples.chunk_by(|a, b| a.id == b.id) {
         if group[0].at < cutoff {
             continue;
         }
         coverage += 1;
+        if let Some(s) = group
+            .iter()
+            .take_while(|s| s.at >= cutoff)
+            .find(|s| (1..=4).any(|i| s.number(i).is_some()))
+        {
+            activity_count += 1;
+            activity_fresh += usize::from(s.at >= now - Duration::hours(24));
+            activity_latest = activity_latest.max(Some(s.at));
+        }
         measure(group, cutoff, &mut lists);
     }
     let picks = merge(&mut lists, limit);
@@ -183,6 +198,9 @@ fn build(samples: &[Sample], now: Stamp, limit: usize, oldest: Option<Stamp>) ->
         as_of: samples.iter().map(|s| s.at).max(),
         oldest,
         coverage,
+        activity_count,
+        activity_fresh,
+        activity_latest,
         lists,
         picks,
     }
@@ -198,19 +216,25 @@ pub(crate) async fn rankings(db: &mut PgConnection) -> Result<Rankings> {
         .filter(|n| matches!(n, 50 | 100))
         .unwrap_or(50) as usize;
     let oldest = sqlx::query_scalar::<_, Option<Stamp>>(
-        "SELECT min(fetched_at) FROM project_snapshots WHERE raw_data->>'source'='github'",
+        "SELECT least((SELECT min(fetched_at) FROM project_snapshots WHERE raw_data->>'source'='github'),
+             (SELECT min(fetched_at) FROM github_activity_samples))",
     )
     .fetch_one(&mut *db)
     .await?;
     // The oldest allowed baseline is 7 + 30 + 3 days old. Transfer only counters.
     let samples = sqlx::query_as::<_, Sample>(
-        "SELECT s.project_id AS id,p.name,s.fetched_at AS at,
+        "SELECT s.project_id AS id,p.name,s.fetched_at AS at,s.run_id AS seq,
         jsonb_build_array(s.raw_data#>'{data,stars}',s.raw_data#>'{data,activity_commits_7d}',
             s.raw_data#>'{data,activity_prs_7d}',s.raw_data#>'{data,activity_commits_30d}',
             s.raw_data#>'{data,activity_prs_30d}') AS numbers
         FROM project_snapshots s JOIN projects p ON p.id=s.project_id
         WHERE s.raw_data->>'source'='github' AND s.fetched_at BETWEEN $1 AND $2
-        ORDER BY s.project_id,s.fetched_at DESC,s.run_id DESC",
+        UNION ALL
+        SELECT a.project_id,p.name,a.fetched_at,0::bigint,
+            jsonb_build_array(a.stars,a.commits_7d,a.prs_7d,a.commits_30d,a.prs_30d)
+        FROM github_activity_samples a JOIN projects p ON p.id=a.project_id
+        WHERE a.fetched_at BETWEEN $1 AND $2
+        ORDER BY id,at DESC,seq DESC",
     )
     .bind(now - Duration::days(40))
     .bind(now)
@@ -248,6 +272,9 @@ mod tests {
         ];
         let g = build(&s, now, 50, Some(ago(30)));
         assert_eq!(g.coverage, 2);
+        assert_eq!(g.activity_count, 2);
+        assert_eq!(g.activity_fresh, 2);
+        assert_eq!(g.activity_latest, Some(now));
         assert_eq!(g.lists.len(), 8);
         assert_eq!(g.lists[0].rows[0].value, 30.);
         assert_eq!(g.lists[1].rows[0].value, 150.);

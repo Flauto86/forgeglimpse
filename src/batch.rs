@@ -1,10 +1,12 @@
 //! Local snapshot analysis with an optional continuous queue for newly discovered projects.
 mod control;
 mod repair;
+mod review;
 use crate::{config::Llm, llm, model::RawProject};
 use anyhow::{Context, Result, ensure};
 use control::Event;
 pub use repair::repair;
+pub(crate) use review::Review;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, types::Json};
@@ -16,6 +18,8 @@ struct Job {
     run: i64,
     #[serde(default)]
     attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<Review>,
 }
 #[derive(Serialize, Deserialize)]
 struct Queue {
@@ -108,6 +112,7 @@ impl Queue {
                 id,
                 run,
                 attempts: 0,
+                review: None,
             }));
             self.total += added;
             self.updated = chrono::Utc::now();
@@ -156,6 +161,7 @@ impl Queue {
                 value=&mut task => return Ok(value),
                 _=timer.tick()=>{
                     self.discover(db,key).await?;
+                    self.reviews(db,key).await?;
                     self.refresh_growth(db).await?;
                     self.sync(db,key,Event::Tick).await?;
                 }
@@ -204,6 +210,9 @@ async fn load(db: &mut PgConnection, key: &str, c: &Llm, follow: bool) -> Result
     Ok(q)
 }
 async fn process(db: &PgPool, c: &Llm, j: &Job, upcoming: Vec<Job>) -> Result<()> {
+    if j.review.is_some() {
+        return review::process(db, c, j).await;
+    }
     let Json(r) = sqlx::query_scalar::<_, Json<RawProject>>(
         "SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND run_id=$2",
     )
@@ -217,7 +226,7 @@ async fn process(db: &PgPool, c: &Llm, j: &Job, upcoming: Vec<Job>) -> Result<()
         attempt = j.attempts + 1,
         "local analysis"
     );
-    llm::quality::analyze(db, c, j.id, &r, j.attempts)
+    llm::quality::analyze(db, c, j.id, &r, j.attempts, None)
         .await
         .context("Ollama / chat")?;
     if c.embedding_model.is_empty() {
@@ -230,7 +239,7 @@ async fn process(db: &PgPool, c: &Llm, j: &Job, upcoming: Vec<Job>) -> Result<()
     // never marks jobs done or changes their order/attempt counters.
     let mut jobs = vec![j.clone()];
     let mut projects = vec![r];
-    for next in upcoming {
+    for next in upcoming.into_iter().filter(|n| n.review.is_none()) {
         if let Some(Json(raw)) = sqlx::query_scalar::<_,Json<RawProject>>(
             "SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND run_id=$2
             AND NOT EXISTS (SELECT 1 FROM project_analyses WHERE project_id=$1 AND task='embedding' AND fingerprint=$3)")
@@ -312,6 +321,7 @@ async fn run_queue(
     let mut q = load(&mut lock, &key, &c, poll.is_some()).await?;
     if poll.is_some() {
         control::register(&mut lock, name).await?;
+        q.reviews(&mut lock, &key).await?;
     }
     if retry {
         q.retry_failed();
@@ -337,7 +347,7 @@ async fn run_queue(
         let Some(j) = next else {
             let Some(t) = &mut timer else { break };
             tokio::select! {
-                _=t.tick()=>{ q.discover(&mut lock,&key).await?; q.refresh_growth(&mut lock).await?; }
+                _=t.tick()=>{ q.discover(&mut lock,&key).await?; q.reviews(&mut lock,&key).await?; q.refresh_growth(&mut lock).await?; }
                 _=tokio::time::sleep(Duration::from_secs(2))=>{}
             }
             continue;
@@ -448,6 +458,95 @@ mod tests {
         r.data = json!({"description":"Local audio editor for testing."});
         let (id, _, _) = crate::store::record(db, &cfg, run, &[r], &[]).await?;
         Ok((id, run))
+    }
+
+    #[sqlx::test]
+    async fn review_after_enrichment_is_selective_and_durable(db: PgPool) -> Result<()> {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let mut c = crate::config::Config::load()?.llm;
+        c.model = "local".into();
+        c.models.clear();
+        c.embedding_model.clear();
+        c.base_url = server.uri();
+        Mock::given(path("/api/tags"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"models":[{"name":"local","digest":"123"}]})),
+            )
+            .mount(&server)
+            .await;
+        let answer = json!({"hypothesis":"Учителя могли бы заказать настройку аудиоредактора.","unknown":"Готовы ли преподаватели платить за настройку редактора?"});
+        Mock::given(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"message":{"content":answer.to_string()}})),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let key = "ollama-batch/review";
+        let (id, run) = add(&db, "example", "first").await?;
+        let mut conn = db.acquire().await?;
+        let mut q = load(&mut conn, key, &c, true).await?;
+        q.finish(true);
+        q.save(&mut conn, key).await?;
+        sqlx::query("INSERT INTO project_analyses(project_id,task,provider,model,version,input,result,fingerprint)
+         SELECT $1,t,'ollama','local',CASE WHEN t='utility' THEN 'catalog/2' ELSE 'catalog/2-insufficient' END,
+         jsonb_build_object('observations',jsonb_build_object('fetched_at',raw_data->>'fetched_at')),$2,t
+         FROM project_snapshots CROSS JOIN unnest(ARRAY['utility','commercial']) t WHERE project_id=$1 AND run_id=$3")
+            .bind(id).bind(json!({"hypothesis":"hypothesis","unknown":"question","checks":"check","inference":"facts"})).bind(run).execute(&db).await?;
+        let change = async |body: &str| -> Result<()> {
+            sqlx::query("UPDATE projects SET current_data=jsonb_set(current_data,'{data,readme}',to_jsonb($1::text)) WHERE id=$2")
+                .bind(body).bind(id).execute(&db).await?;
+            Ok(())
+        };
+        sqlx::query("UPDATE projects SET current_data=jsonb_set(current_data,'{data}','{}')")
+            .execute(&db)
+            .await?;
+        change("small text").await?;
+        assert_eq!(q.reviews(&mut conn, key).await?, 0);
+        let first = "This detailed manual explains how to edit a recording and mix audio tracks for music lessons and a school concert.";
+        change(first).await?;
+        assert_eq!(q.reviews(&mut conn, key).await?, 1);
+        let mut q = load(&mut conn, key, &c, true).await?;
+        assert_eq!(q.reviews(&mut conn, key).await?, 0);
+        let j = q.pending.front().unwrap();
+        assert_eq!(j.review.as_ref().unwrap().tasks, ["commercial"]);
+        process(&db, &c, j, vec![]).await?;
+        // Simulate a worker restarting between a saved reply and its checkpoint.
+        sqlx::query("UPDATE local_reviews SET completed_at=NULL")
+            .execute(&db)
+            .await?;
+        process(&db, &c, j, vec![]).await?;
+        q.finish(true);
+        change(&first.replace(' ', "   ")).await?;
+        sqlx::query(
+            "UPDATE projects SET current_data=jsonb_set(current_data,'{data,stars}','900')",
+        )
+        .execute(&db)
+        .await?;
+        assert_eq!(q.reviews(&mut conn, key).await?, 0);
+        let body = "Create and publish a podcast with separate episodes, subtitles, comments and automatically generated show notes.";
+        change(body).await?;
+        assert_eq!(q.reviews(&mut conn, key).await?, 1);
+        let j = q.pending.front().unwrap();
+        assert_eq!(j.review.as_ref().unwrap().reason, "readme_changed");
+        process(&db, &c, j, vec![]).await?;
+        q.finish(true);
+        assert_eq!(q.known(), [id]);
+        assert_eq!(q.reviews(&mut conn, key).await?, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM project_analyses WHERE project_id=$1"
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await?,
+            5
+        );
+        assert!(sqlx::query_scalar::<_,bool>("SELECT raw_data#>>'{data,readme}' IS NULL FROM project_snapshots WHERE project_id=$1").bind(id).fetch_one(&db).await?);
+        Ok(())
     }
 
     #[sqlx::test]
@@ -738,11 +837,13 @@ mod tests {
         let first = Job {
             id: a,
             run: r1,
+            review: None,
             attempts: 0,
         };
         let second = Job {
             id: b,
             run: r2,
+            review: None,
             attempts: 0,
         };
         process(&db, &c, &first, vec![second.clone()]).await?;

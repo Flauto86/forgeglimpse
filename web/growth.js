@@ -71,6 +71,35 @@ function growthView(rev){
       el("div","stat growth-limit",el("label","",t("Priority limit","Лимит подборки"),limit),save));
   }
 
+  function activitySummary(){
+    const q=data.activity_queue;
+    const percent=data.coverage?num(Math.round(10000*data.activity_count/data.coverage)/100)+"%":"—";
+    const labels={
+      ready:t("Waiting for first check","Ожидание первой проверки"),
+      checking:t("Checking a repository","Проверяем репозиторий"),
+      limited:t("Waiting for API quota","Ожидание лимита API"),
+      reserved:t("Quota reserved for discovery","Резерв запросов для основного обхода"),
+      partial:t("Last check incomplete","Последняя проверка частичная"),
+      error:t("Last check failed","Последняя проверка не удалась"),
+      missing:t("Last repository unavailable","Последний репозиторий недоступен"),
+      ok:t("Last check complete","Последняя проверка завершена")
+    };
+    const summary=el("div","row",
+      el("strong","",t("Commit or PR data · ","Данные по коммитам или PR · ")+num(data.activity_count)+" / "+num(data.coverage)+" ("+percent+")"),
+      el("span","hint",t("Updated in 24 h · ","За последние сутки обновлено · ")+num(data.activity_fresh)));
+    const details=el("div","meta",
+      el("span","",t("Latest measurement · ","Последний замер · ")+date(data.activity_latest)),
+      el("span","",t("Due · ","Ожидают проверки · ")+num(q.due)+" / "+num(q.total)));
+    if(!q.enabled){
+      details.append(badge(t("Statistics collection disabled","Сбор статистики выключен"),"warn"));
+    }else if(q.total){
+      details.append(badge(labels[q.state]||labels.ready,["error","missing","limited"].includes(q.state)?"warn":""));
+      if(q.next_at&&q.state!=="checking")details.append(el("span","",t("Next check no earlier than ","Следующая проверка не раньше ")+date(q.next_at)));
+      if(q.remaining!=null)details.append(el("span","",t("Last known API quota · ","Остаток запросов при проверке · ")+num(q.remaining)));
+    }
+    return el("section","panel pad",summary,details);
+  }
+
   function draw(){
     const {picks,coverage,as_of,oldest,paused,online}=data;
     const times=el("div","meta",icon("clock"),t("Latest snapshot · ","Последний снимок · ")+date(as_of));
@@ -96,7 +125,7 @@ function growthView(rev){
     for(const days of [7,30]){
       periods.append(button(period(days),()=>{view.days=days;refresh()}));
     }
-    content.replaceChildren(settings(),el("section","panel",el("div","row growth-tabs",metrics,periods),summary,results));
+    content.replaceChildren(settings(),activitySummary(),el("section","panel",el("div","row growth-tabs",metrics,periods),summary,results));
     function activate(group,index){
       Array.from(group.children).forEach((b,i)=>{
         b.setAttribute("aria-pressed",String(i===index));
@@ -126,9 +155,9 @@ function growthView(rev){
           !coverage?t("Enable GitHub in Settings and wait for the next scan.","Проверьте, включён ли GitHub в настройках, и дождитесь сканирования."):
           !noData?t("Only positive growth or activity appears here.","В рейтинг попадают только проекты с положительным ростом или активностью."):
           metric==="commits"||metric==="prs"?
-            t("Counts appear after a detailed GitHub check covers the entire period.","Число событий появится после подробной проверки GitHub за весь период."):
-          combined?t("Star growth requires snapshots 7 or 30 days apart. Commits and new PRs come from detailed repository checks.",
-            "Для роста звёзд нужны снимки с интервалом 7 или 30 дней. Коммиты и новые PR появятся после подробной проверки репозиториев."):
+            t("Counts appear once the activity check covers the entire period.","Число событий появится после замера за весь период."):
+          combined?t("Star growth requires snapshots 7 or 30 days apart. Commit and PR data comes from background checks.",
+            "Для роста звёзд нужны снимки с интервалом 7 или 30 дней. Данные по коммитам и новым PR появятся после фоновых проверок."):
           t("This ranking needs two snapshots about "+period(days)+" apart.","Нужны два снимка с интервалом около "+period(days)+".")+
             (metric==="percent"?t(" The initial star count must be above zero."," Для расчёта процента нужна хотя бы одна звезда на начало периода."):""))));
         return;
@@ -173,8 +202,8 @@ function growthView(rev){
       if(!combined)results.append(el("p","hint bar",starMetric?
         t("Only positive gains between observed snapshots count. Percentage growth requires a nonzero baseline.",
           "Учитывается положительный прирост между снимками. При нуле звёзд в начале периода рост в процентах не рассчитывается."):
-        t("Counts use detailed checks from the past 7 days. Missing measurements are excluded.",
-          "Учитываются подробные проверки за последние 7 дней. Проекты без измерений исключены.")));
+        t("Counts use measurements from the past 7 days. Missing measurements are excluded.",
+          "Учитываются замеры за последние 7 дней. Проекты без измерений исключены.")));
     }
     refresh();
   }

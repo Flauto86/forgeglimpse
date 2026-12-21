@@ -1,0 +1,40 @@
+.rec-selects {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,2fr);gap:16px;align-items:end}
+.rec-selects details {align-self:center;margin-top:20px;font-size:14px}
+.rec-selects details[open] {margin-top:0}
+.rec-selects details p {margin-top:6px}
+.rec-tabs {margin-top:16px;border-top:1px solid var(--line);padding-top:14px}
+.rec-tabs button:not(.active) {border-color:transparent}
+.rec-status {margin-bottom:12px;font-size:15px}
+.rec-card {overflow-wrap:anywhere}
+.rec-top .name {font-size:20px}
+.rec-top .score {display:flex;gap:4px;align-items:baseline}
+.rec-top .score meter {align-self:center;width:80px;margin-left:6px}
+.rec-index {font-size:13px;color:var(--green);background:var(--mint);min-width:26px;line-height:26px;text-align:center;border-radius:50%;font-weight:600}
+.rec-card .meta {margin-top:6px}
+.rec-card .meta a {display:inline-flex;align-items:center;gap:3px}
+.rec-card .meta svg {width:14px;height:14px}
+.rec-why {margin:16px 0;background:var(--light);border-left:3px solid var(--green);border-radius:0 7px 7px 0;padding:9px 12px;font-size:14px}
+.rec-why strong {color:var(--green)}
+.rec-reviews {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.rec-review h3 {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rec-review .hint {margin-top:6px}
+.rec-review div.hint {font-size:12px}
+.rec-report {margin-top:16px;font-size:14px}
+.rec-report p,.rec-history p {margin-top:8px}
+.rec-report ul {padding-left:20px;margin-block:8px}
+.rec-actions {margin-top:16px;border-top:1px solid var(--line);padding-top:14px}
+.rec-history {margin-top:12px;font-size:13px}
+.rec-history summary {color:var(--dim)}
+@media(max-width:810px){
+  .rec-selects {grid-template-columns:1fr 1fr}
+  .rec-selects details {grid-column:1/-1;margin-top:0}
+  .rec-reviews {grid-template-columns:1fr;gap:16px}
+  .rec-top .name {font-size:17px}
+  .rec-actions,.rec-tabs {gap:6px}
+  .rec-actions button,.rec-tabs button {font-size:13px;padding-inline:9px}
+}
+@media(max-width:530px){
+  .rec-selects {grid-template-columns:minmax(0,1fr);gap:12px}
+  .rec-actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .rec-actions .flat {grid-column:1/-1}
+}

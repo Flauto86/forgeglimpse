@@ -12,10 +12,56 @@ type Cache = HashMap<String, (Instant, String, HeaderMap)>;
 #[derive(Clone)]
 pub struct Http {
     client: Client,
+    activity: Option<Arc<Mutex<GitHubQuota>>>,
     cache: Arc<Mutex<Cache>>,
     next: Arc<Mutex<HashMap<String, Instant>>>,
 }
+/// Per-sample budget for the low priority GitHub collector. The normal
+/// scanner can still use its reserved core requests.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GitHubQuota {
+    pub remaining: Option<i64>,
+    pub reset: Option<i64>,
+    pub retry_at: i64,
+    pub status: u16,
+}
+
+impl GitHubQuota {
+    pub fn observe(&mut self, code: u16, h: &HeaderMap, now: i64) {
+        self.status = code;
+        let header = |name: &str| h.get(name).and_then(|s| s.to_str().ok());
+        let number = |name| header(name).and_then(|s| s.parse::<i64>().ok());
+        self.remaining = number("x-ratelimit-remaining").or(self.remaining);
+        self.reset = number("x-ratelimit-reset").or(self.reset);
+        let retry = header("retry-after").and_then(|s| {
+            s.parse::<i64>()
+                .ok()
+                .map(|secs| now.saturating_add(secs))
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(s)
+                        .ok()
+                        .map(|dt| dt.timestamp())
+                })
+        });
+        if self.remaining.is_some_and(|r| r <= 20) {
+            self.retry_at = self.reset.unwrap_or(now + 3600).max(now + 60);
+        }
+        if let Some(t) = retry {
+            self.retry_at = self.retry_at.max(t.max(now + 1));
+        } else if matches!(code, 403 | 429) {
+            self.retry_at = self.retry_at.max(now + 300);
+        }
+        self.retry_at = self.retry_at.min(now + 86400);
+    }
+}
 impl Http {
+    pub(crate) fn for_activity(quota: Arc<Mutex<GitHubQuota>>) -> Result<Self> {
+        Ok(Self {
+            activity: Some(quota),
+            ..Self::new()?
+        })
+    }
+
     pub fn new() -> Result<Self> {
         let client = Client::builder()
             .user_agent("ForgeGlimpse/0.1 (public open source discovery)")
@@ -25,6 +71,7 @@ impl Http {
             .build()?;
         Ok(Self {
             client,
+            activity: None,
             cache: Default::default(),
             next: Default::default(),
         })
@@ -62,6 +109,12 @@ impl Http {
             200
         };
         for n in 0..3 {
+            if let Some(q) = &self.activity {
+                ensure!(
+                    n == 0 && q.lock().await.retry_at == 0,
+                    "activity budget paused"
+                );
+            }
             let at = {
                 let mut next = self.next.lock().await;
                 let at = next
@@ -89,6 +142,11 @@ impl Http {
                 Ok(mut res) => {
                     let status = res.status();
                     let h = res.headers().clone();
+                    if let Some(q) = &self.activity {
+                        q.lock()
+                            .await
+                            .observe(status.as_u16(), &h, chrono::Utc::now().timestamp());
+                    }
                     let exhausted = h.get("x-ratelimit-remaining").is_some_and(|x| x == "0");
                     let wait = h
                         .get("retry-after")
@@ -129,12 +187,15 @@ impl Http {
                         }
                         return Ok((text, h));
                     }
-                    if n == 2 || exhausted || !(status.is_server_error() || status.as_u16() == 429)
+                    if self.activity.is_some()
+                        || n == 2
+                        || exhausted
+                        || !(status.is_server_error() || status.as_u16() == 429)
                     {
                         bail!("{host} HTTP {status}")
                     }
                 }
-                Err(e) if n == 2 => return Err(e.without_url().into()),
+                Err(e) if n == 2 || self.activity.is_some() => return Err(e.without_url().into()),
                 Err(_) => {}
             }
             sleep(Duration::from_millis(350 << n)).await;

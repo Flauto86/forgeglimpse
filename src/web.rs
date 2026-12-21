@@ -18,9 +18,11 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 mod catalog;
 mod connections;
+mod diagnostics;
 mod growth;
 mod login;
 mod queue;
+mod recommend;
 
 #[derive(Clone)]
 struct App {
@@ -89,7 +91,13 @@ pub fn router(db: PgPool, c: Config) -> Router {
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../web/style.css"),
+                    concat!(
+                        include_str!("../web/style.css"),
+                        "\n",
+                        include_str!("../web/diagnostics.css"),
+                        "\n",
+                        include_str!("../web/recommend.css")
+                    ),
                 )
             }),
         )
@@ -104,7 +112,11 @@ pub fn router(db: PgPool, c: Config) -> Router {
                     concat!(
                         include_str!("../web/app.js"),
                         "\n",
-                        include_str!("../web/growth.js")
+                        include_str!("../web/growth.js"),
+                        "\n",
+                        include_str!("../web/recommend.js"),
+                        "\n",
+                        include_str!("../web/diagnostics.js")
                     ),
                 )
             }),
@@ -122,6 +134,8 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/project/{id}/documents/{doc}", get(document))
         .route("/api/settings", post(settings))
         .merge(catalog::router())
+        .merge(diagnostics::router())
+        .merge(recommend::router())
         .merge(growth::router())
         .merge(connections::router())
         .merge(queue::router())
@@ -350,6 +364,7 @@ async fn project(State(a): State<App>, Path(id): Path<i64>) -> Output {
                 _ => "legacy",
             };
             row["quality"] = json!(label);
+            row["review_reason"] = json!(input["review"]["reason"].as_str());
         }
         analyses.push(row);
     }
@@ -491,6 +506,7 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     let jobs = tokio::spawn(scan::profiles::worker(db.clone(), c.clone()));
     let scanner = tokio::spawn(schedule(db.clone(), c.clone()));
     let readmes = tokio::spawn(crate::readmes::worker(db.clone(), c.clone()));
+    let activity = tokio::spawn(scan::activity::worker(db.clone(), c.clone()));
     let bot = c
         .telegram_ready()
         .then(|| tokio::spawn(telegram::worker(db.clone(), c.clone())));
@@ -498,6 +514,8 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     axum::serve(listener, router(db.clone(), c))
         .with_graceful_shutdown(shutdown())
         .await?;
+    activity.abort();
+    let _ = activity.await;
     jobs.abort();
     let _ = jobs.await;
     scanner.abort();

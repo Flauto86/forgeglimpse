@@ -37,11 +37,12 @@ main.firstElementChild.textContent=t("Loading projects…","Загружаем �
 document.querySelector("footer span").textContent="ForgeGlimpse · "+t("Moscow time · A dash means no data yet","Время московское · Прочерк означает, что данных пока нет");
 document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · AGPL-3.0";
 const tabs = {
-  projects: t("Projects","Проекты"), growth: t("Growth","Рост"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
+  projects: t("Projects","Проекты"), recommend:t("Recommendations","Рекомендации"), growth: t("Growth","Рост"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
   clusters: t("Clusters","Кластеры"), queue: t("AI queue","Очередь ИИ"), settings: t("Settings","Настройки")
 };
 const paths = {
   projects:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  recommend:"M12 2l2.9 6.2L22 9.3l-5.2 5.1 1.2 7.1-6-3.4-6 3.4 1.2-7.1L2 9.3l7.1-1.1z",
   growth:"M3 18l6-7 4 4 8-10M14 5h7v7",
   watch:"M6 3h12v18l-6-4-6 4z",
   queue:"M3 5h2m4 0h12M3 12h2m4 0h5M3 19h2m4 0h5m3-7 5 4-5 4z",
@@ -220,6 +221,17 @@ function updateNav() {
     const a=active.getBoundingClientRect(), n=nav.getBoundingClientRect();
     if(a.left<n.left||a.right>n.right)nav.scrollLeft+=a.left-n.left+(a.width-n.width)/2;
   }
+}
+function reviewLabel(reason){
+  if(!reason)return "";
+  const key=reason.replace(/_changed$/,"");
+  const field=({readme:"README",description:t("description","описание"),release_notes:t("release notes","сведения о выпуске"),changelog:t("changelog","журнал изменений")})[key]||key;
+  return (reason.endsWith("_changed")?t("Content changed · ","Изменилось содержание · "):t("New evidence · ","Новые данные · "))+field;
+}
+function reviewNote(p){
+  if(!p.review)return null;
+  const parts=p.review.tasks.map(k=>k==="utility"?t("use case","применение"):t("demand","спрос")).join(", ");
+  return el("span","hint review-note",reviewLabel(p.review.reason)+" · "+parts);
 }
 const projectLink = p=>link("#project/"+p.id,p.name,"name");
 const title = (name,...rest)=>el("div","row heading",el("h1","",name),...rest);
@@ -571,7 +583,7 @@ async function detail(id,rev){
     legacy:t("Previous analysis","Прежний разбор")
   };
   if(analyses.length)main.append(panel(t("Analysis","Анализ модели"),analyses.map(a=>el("details","box",
-    el("summary","",[({utility:t("Use case","Применение"),commercial:t("Demand","Спрос")})[a.task]||a.task,qualityLabel[a.quality],a.quality==="insufficient"?null:a.model,date(a.created_at)].filter(Boolean).join(" · ")),
+    el("summary","",[({utility:t("Use case","Применение"),commercial:t("Demand","Спрос")})[a.task]||a.task,qualityLabel[a.quality],reviewLabel(a.review_reason),a.quality==="insufficient"?null:a.model,date(a.created_at)].filter(Boolean).join(" · ")),
     Object.entries(a.result).map(([k,v])=>el("p","",el("strong","",({inference:a.quality==="screened"||a.quality==="insufficient"?t("Source","Источник"):t("Inference","Вывод"),hypothesis:t("Hypothesis","Гипотеза"),unknown:t("Unknown","Неизвестно"),checks:t("Checks","Проверить")})[k]||k," · "),typeof v==="string"?v:JSON.stringify(v)))
   ))));
   main.append(panel(t("Sources","Источники"),links.length?links.map(x=>el("p","",link(x.evidence,[srcName(x.source)," · ",date(x.fetched_at)," ↗"]))):link(response.evidence||p.url,t("View source","Перейти к данным"))));
@@ -1470,7 +1482,7 @@ function settings(){
   main.append(title(tabs.settings,badge(state.overridden?t("Saved settings","Настройки из базы"):t("TOML defaults","Настройки из TOML"),"info")),
     panel(t("Scanning and integrations","Сканирование и интеграции"),el("div","grid box",controls.mode,controls.integrations)),
     panel(aiLabel,ai.view),
-    panel(t("Sources","Источники"),el("p","hint",t("Select sources to scan. Each source shows the status, time and result count of its latest scan.","Отмеченные источники участвуют в сканировании. Указаны статус, время и число результатов последней проверки.")),choices),
+    panel(t("Sources","Источники"),el("p","hint",t("Select sources to scan. Each source shows the status, time and result count of its latest scan.","Отмеченные источники участвуют в сканировании. Указаны статус, время и число результатов последней проверки.")),choices,sourceDiagnostics()),
     panel(t("Profiles","Профили"),form.view),
     el("div","row panel actions",reset,save));
   main.oninput=()=>{dirty=true};
@@ -1560,7 +1572,7 @@ function queueView(rev){
       const move=t("Review next","Проверить следующим");
       const action=failedOnly?null:i===0?badge(t("Next","Следующий"),"good"):
         button(move,()=>send({action:"prioritize",project_id:p.id}),"",move+" · "+p.name);
-      jobs.append(el("div","queue-job",el("span","muted",num(i+1)),el("div","",projectLink(p),
+      jobs.append(el("div","queue-job",el("span","muted",num(i+1)),el("div","",projectLink(p),reviewNote(p),
         p.attempts?el("div","hint",t("Attempts · ","Попыток · ")+num(p.attempts)):null),action));
     }
     updateButtons();
@@ -1587,9 +1599,10 @@ function queueView(rev){
     current.replaceChildren(el("div","row",el("h2","","Ollama · "+(d.model||"—")),
       el("span","hint",t("Updated · ","Обновлено · ")+date(d.updated))));
     current.append(el("p","hint",t("Reviewed includes projects with insufficient evidence. Open a project to see the status of each analysis.","В число проверенных входят проекты с недостаточными данными. Статус каждого разбора указан в карточке.")));
+    if(d.reviews)current.append(el("p","hint",t("Rechecks included in remaining jobs · ","Повторных проверок среди оставшихся · ")+num(d.reviews)));
     if(d.embedding)current.append(el("p","hint",t("Embeddings · ","Векторная модель · ")+d.embedding));
     if(d.current)current.append(el("div","flex queue-now",icon("clock"),d.online?t("Reviewing","На проверке"):t("Last active","Последний проект"),
-      projectLink(d.current),el("span","hint",t("Started · ","Начало · ")+date(d.current.started))));
+      projectLink(d.current),reviewNote(d.current),el("span","hint",t("Started · ","Начало · ")+date(d.current.started))));
     if(!d.online)current.append(el("div","box",el("p","",t("Check the worker. If stopped, start it in the project directory.","Проверьте обработчик. Если он остановлен, запустите из папки проекта.")),
       el("p","",el("code","","docker compose up -d --build ollama-batch")),
       el("p","hint",t("Without Docker · ","Без Docker · "),el("code","","./forgeglimpse ollama-batch catalog --follow")),
@@ -1674,6 +1687,7 @@ async function render(){
     previousTab=Object.hasOwn(tabs,tab)?tab:"projects";
     switch(tab){
       case "watch":list(true);break;
+      case "recommend":await recommendView(rev);break;
       case "growth":await growthView(rev);break;
       case "clusters":await clusters(rev);break;
       case "queue":queueView(rev);break;

@@ -175,6 +175,15 @@ impl Github {
         }
         Ok(p)
     }
+    pub(crate) async fn activity(&self, name: &str) -> Result<RawProject> {
+        let mut p = self.metadata(name).await?;
+        ensure!(
+            p.name.eq_ignore_ascii_case(name),
+            "unexpected GitHub repository"
+        );
+        activity::windows(&self.http, &p.evidence, &mut p.data, p.fetched_at, None).await;
+        Ok(p)
+    }
     pub async fn detail(&self, name: &str) -> Result<RawProject> {
         let mut p = self.metadata(name).await?;
         let data = &mut p.data;
@@ -363,11 +372,15 @@ impl SourceCollector for Github {
             30
         };
         ensure!(max >= min, "invalid age window");
-        let window = format!(
-            "created:{}..{}",
-            now - Duration::days(max),
-            now - Duration::days(min)
-        );
+        // GitHub rejects dates before 1970 with HTTP 422, including the
+        // century-wide age range used by profiles without an upper bound.
+        let since =
+            (now - Duration::days(max)).max(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+        let until = now - Duration::days(min);
+        if until < since {
+            return Ok(vec![]);
+        }
+        let window = format!("created:{since}..{until}");
         let (sort, signal) = match query.mode.as_str() {
             "trending" => (
                 "updated",
@@ -433,6 +446,33 @@ mod tests {
         let events = Github::new(Http::new()?, &m.uri()).signals().await?;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].1, "release");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn github_age_window_respects_epoch() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(path("/search/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gh = Github::new(Http::new()?, &server.uri());
+        let mut query = Query {
+            limit: 5,
+            max_age: 36500,
+            ..Default::default()
+        };
+        gh.collect(&query).await?;
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests[0]
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "q" && v.contains("created:1970-01-01.."))
+        );
+        query.min_age = 36499;
+        assert!(gh.collect(&query).await?.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
         Ok(())
     }
     #[tokio::test]

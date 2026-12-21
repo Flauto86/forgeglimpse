@@ -63,9 +63,13 @@ Saving a new or edited profile immediately checks the full catalog and queues a 
 
 **Projects** searches every saved project before pagination. Try `audio rust`. Each word can match a different field, including the owner or URL, description, topics, dependencies, license, language, profile, release notes, archived documents, README or saved AI analysis. Matching fields appear in the results. Filters, sorting and comparisons work across pages.
 
+### Daily recommendations
+
+Open **Recommendations** for up to ten matches per Moscow calendar day, across all profiles or within one. The app saves the list when you open it. Each card shows why the project matched, possible uses, commercial hypotheses and checks for installation and integration. Rate it **Interested**, **Review later**, **Already using** or **Not a fit**. Marked projects stay out of new picks until you clear the mark. The date selector opens earlier lists with current reports. Lists and ratings stay in PostgreSQL. This view requires no AI account.
+
 ### GitHub growth
 
-Open **Growth** for 7- and 30-day rankings by stars gained, percentage growth, commits and new pull requests. One shared selection of up to 50 unique repositories (optionally 100) shows each reason for inclusion. The continuous Ollama worker checks waiting picks after manual priorities, then automatically continues with the rest of the catalog. Completed projects stay completed. [How measurements work](docs/configuration.md#github-growth).
+Open **Growth** for 7- and 30-day rankings by stars gained, percentage growth, commits and new pull requests. One shared selection of up to 50 unique repositories (optionally 100) shows each reason for inclusion. The continuous Ollama worker checks waiting picks after manual priorities, then automatically continues with the rest of the catalog. A separate queue updates activity counters within the available GitHub quota. See **Growth** for coverage and **Settings → Sources** for diagnostics and estimated retry times. [How measurements work](docs/configuration.md#github-growth).
 
 ### README archive and repository structure
 
@@ -77,15 +81,15 @@ To customize path hints, create a local `config/path-signals.json` such as `{"st
 
 Profiles imported as JSON may include a `rules` array. For example, `[{"label":"Database backup","all":[["sqlite","postgres"],["backup"]],"none":["mock"],"adapt":false}]` requires a database term and a backup term. Use `adapt: true` for reusable components. Review the matched terms, source and license in the project view.
 
-### Upgrading to beta.8
+### Upgrading to beta.9
 
-The first start builds local search tables for existing projects and documents. Allow extra disk space and startup time.
+Migrations 0011–0013 run on startup. The continuous worker automatically revisits missing parts of older local analyses when enough new evidence is available. Large archives can generate a backlog. Use **AI queue** to see the reason and pause or resume.
 
 Back up PostgreSQL, configuration, the encryption key and worker state. Stop the optional worker, update the server and worker together, and keep the same database and volumes. Migrations run automatically. Use the same queue name and models to resume. The optional `quality-repair catalog` command previews flagged jobs. Applying the plan requires a stopped worker and an explicit `--apply`.
 
 ### Continuous Ollama analysis
 
-To check each new project once, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. Open **AI queue** to pause after the current project, resume, prioritize a project or profile and retry failed jobs. The panel also shows throughput and estimated time remaining. See [queue controls](docs/configuration.md#continuous-local-analysis) and the [local model comparison](docs/ollama-benchmark.md).
+To check new and updated projects, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. Open **AI queue** to pause after the current project, resume, prioritize a project or profile and retry failed jobs. The panel also shows throughput and estimated time remaining. See [queue controls](docs/configuration.md#continuous-local-analysis) and the [local model comparison](docs/ollama-benchmark.md).
 
 ### AI connections
 

@@ -1,3 +1,4 @@
+pub mod activity;
 mod details;
 pub mod profiles;
 use crate::{

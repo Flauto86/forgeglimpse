@@ -99,13 +99,19 @@ The manual scan starts immediately, even before setup. Run it when no other scan
 
 Configure a local Ollama model in `config/settings.toml`. The optional worker uses only local models, independently of the AI settings for regular scans. Run `docker compose up -d --build ollama-batch` or start the native command with `--follow`. Without that flag the native command processes a fixed snapshot and exits.
 
-The worker checks PostgreSQL at startup and every 15 seconds, including while a model responds or the queue is empty. A profile search, scheduled scan or manual import that stores a new project and snapshot makes it eligible. The latest available snapshot is pinned when a project joins the queue. Further observations of the same project do not enqueue it again. The default queue is `catalog`. Resume with the same name and models to keep pending jobs, progress and attempt counts. A different name starts a separate pass.
+The worker checks PostgreSQL at startup and every 15 seconds, including while a model responds or the queue is empty. A profile search, scheduled scan or manual import that stores a new project and snapshot makes it eligible. The latest available snapshot is pinned when a project joins the queue. Repeated measurements alone do not enqueue it again. The default queue is `catalog`. Resume with the same name and models to keep pending jobs, progress and attempt counts. A different name starts a separate pass.
 
 Only one worker runs at a time. Open **AI queue** to control the continuous worker. Pause lets the current project finish. It survives a restart and keeps discovering new arrivals. Resume allows the next job to start. Search by name or `#ID` to move one waiting project to the front, or choose a profile to prioritize all its pending matches in their existing order. After three unsuccessful attempts a job moves to the failed list. Resolve the problem, then choose **Retry all failed** to reset those attempts. The dashboard refreshes every five seconds. If the worker stops, its last checkpoint remains visible and controls are disabled.
 
 Throughput counts successful projects over the last 20 attempts, including time spent on failed attempts and scheduled retry delays. The estimate assumes no new arrivals and similar load. It is hidden while paused, offline or without a successful sample. The worker sends up to eight pinned snapshots together for embeddings, with single-project fallback. Text analyses still run separately. Inspect the worker log for `Ollama timings` to compare request time, model load, prompt evaluation and generation. See [local model comparison](ollama-benchmark.md).
 
 Use `docker compose stop ollama-batch` to stop the process. Start it again with `docker compose up -d ollama-batch`. The native `--retry-failed` flag can be combined with `--follow`. A saved pause remains in effect until you resume it.
+
+### Rechecking enriched projects
+
+A local review uses the current project evidence, including README content received after the pinned snapshot. On upgrade the worker revisits only tasks whose latest local result was insufficient if a README of at least 100 characters or a description of at least 50 has arrived. New material and substantial edits to the observed README, description, release notes or changelog can trigger another review. Only the first 1,200 characters per field are considered. A material edit changes at least five distinct words and at least 20% of the combined vocabulary. For newly available evidence, missing sections are prioritized. For material changes both sections are reconsidered.
+
+Review tasks coalesce by project. A successful section is cached by revision across retries. Earlier answers and the original project snapshot are preserved. The queue counts each project once, including pending reviews. A recheck can therefore decrease the completed count temporarily. It does not regenerate embeddings or route data to cloud services.
 
 ## Catalog search
 
@@ -114,6 +120,8 @@ Use `docker compose stop ollama-batch` to stop the process. Start it again with 
 ## GitHub growth
 
 Open **Growth** or read `GET /api/growth`. For each of 7 and 30 days, the app ranks positive absolute and percentage star gains, commits on the default branch and newly created PRs of all states. The last observation must be at most seven days old. For stars, the nearest baseline can be up to 15 minutes newer or 1 day (weekly) or 3 days (monthly) older than the target. A zero baseline excludes percentage growth. Each row shows actual dates.
+
+A separate background queue samples public GitHub repositories when setup is complete, GitHub is enabled and `scanner.detail_limit` is positive. It gives two turns to priority picks (watched, profile matches, project score) and one to the oldest due repository. Complete checks are due again in 24 hours. Incomplete measurements normally retry in 12 hours. Each sample uses up to six requests. The worker reserves API capacity for discovery, follows rate limit headers and backs off before a long-cycle scan without a token. With a large catalog and no token, coverage can be partial. See **Growth** for actual coverage, outstanding jobs and timing.
 
 Detailed GitHub checks rotate according to `scanner.detail_limit`. They may request two filtered commit counts and up to three pages of 100 pull requests. Incomplete windows and missing measurements stay unranked. The lists cover the observed catalog, not all of GitHub.
 

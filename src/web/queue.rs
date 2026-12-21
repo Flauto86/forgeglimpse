@@ -51,6 +51,8 @@ struct Job {
     id: i64,
     #[serde(default)]
     attempts: u8,
+    #[serde(default)]
+    review: Option<crate::batch::Review>,
 }
 
 #[derive(Default, Deserialize)]
@@ -113,7 +115,7 @@ async fn status(State(a): State<App>) -> Output {
         .collect();
     let job = |j: &Job| {
         let name = projects.get(&j.id).map(|p| p.0.as_str()).unwrap_or("—");
-        json!({"id":j.id,"name":name,"attempts":j.attempts})
+        json!({"id":j.id,"name":name,"attempts":j.attempts,"review":j.review})
     };
     let mut counts = HashMap::new();
     let mut current = None;
@@ -143,7 +145,7 @@ async fn status(State(a): State<App>) -> Output {
     Ok(Json(json!({
         "name":c.name,"online":c.online,"paused":c.paused,"model":q.model,
         "embedding":q.embedding,"total":q.total,"done":q.done,"pending":q.pending.len(),
-        "failed":q.failed.len(),"updated":q.updated,"current":current,
+        "reviews":q.pending.iter().filter(|j|j.review.is_some()).count(),"failed":q.failed.len(),"updated":q.updated,"current":current,
         "rate_per_hour":rate,"eta_seconds":eta,"last_error":c.last_error,
         "waiting":waiting,"failures":failures,"profiles":profiles,
         "commands":c.priority.len()+usize::from(c.retry)

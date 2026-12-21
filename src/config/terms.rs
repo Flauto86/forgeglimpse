@@ -110,53 +110,73 @@ static MESSENGER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn matches(p: &Profile, r: &RawProject) -> bool {
-    // Neither the repository owner nor a phrase spanning two fields is evidence.
-    let name = r.name.rsplit('/').next().unwrap_or_default();
-    let description = r.data["description"].as_str().unwrap_or_default();
-    let tags: Vec<_> = r.data["topics"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.as_str())
-        .map(normalized)
-        .filter(|t| !t.is_empty())
-        .collect();
-    let content = format!(
-        "{}\n{}\n{}",
-        normalized(name),
-        normalized(description),
-        tags.join("\n")
-    );
-    if p.exclude
-        .iter()
-        .any(|term| contains(&content, &normalized(term)))
-    {
-        return false;
-    }
-    let content = content.as_str();
-    p.keywords.iter().chain(&p.synonyms).any(|term| {
-        let word = normalized(term);
-        match p.platform_for(&word) {
-            Some(Platform::Avito) => contains(content, "avito") || contains(content, "авито"),
-            Some(Platform::Vk) => [
-                "vk",
-                "вк",
-                "вконтакте",
-                "vkontakte",
-                "vkbot",
-                "vkapi",
-                "vkbottle",
-            ]
+    p.matched_term(r).is_some()
+}
+
+impl Profile {
+    pub(crate) fn matched_term(&self, r: &RawProject) -> Option<&str> {
+        let p = self;
+        // Neither the repository owner nor a phrase spanning two fields is evidence.
+        let name = r.name.rsplit('/').next().unwrap_or_default();
+        let description = r.data["description"].as_str().unwrap_or_default();
+        let tags: Vec<_> = r.data["topics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str())
+            .map(normalized)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let content = format!(
+            "{}\n{}\n{}",
+            normalized(name),
+            normalized(description),
+            tags.join("\n")
+        );
+        if p.exclude
             .iter()
-            .any(|t| contains(content, t)),
-            Some(Platform::Messenger) => MESSENGER.is_match(content),
-            None => contains(content, &word),
+            .any(|term| contains(&content, &normalized(term)))
+        {
+            return None;
         }
-    }) || p.topics.iter().any(|term| tags.contains(&normalized(term)))
-        || p.languages.iter().any(|l| {
-            l.trim()
-                .eq_ignore_ascii_case(r.data["language"].as_str().unwrap_or_default())
-        })
+        let content = content.as_str();
+        p.keywords
+            .iter()
+            .chain(&p.synonyms)
+            .find(|term| {
+                let word = normalized(term);
+                match p.platform_for(&word) {
+                    Some(Platform::Avito) => {
+                        contains(content, "avito") || contains(content, "авито")
+                    }
+                    Some(Platform::Vk) => [
+                        "vk",
+                        "вк",
+                        "вконтакте",
+                        "vkontakte",
+                        "vkbot",
+                        "vkapi",
+                        "vkbottle",
+                    ]
+                    .iter()
+                    .any(|t| contains(content, t)),
+                    Some(Platform::Messenger) => MESSENGER.is_match(content),
+                    None => contains(content, &word),
+                }
+            })
+            .or_else(|| {
+                p.topics
+                    .iter()
+                    .find(|term| tags.contains(&normalized(term)))
+            })
+            .or_else(|| {
+                p.languages.iter().find(|l| {
+                    l.trim()
+                        .eq_ignore_ascii_case(r.data["language"].as_str().unwrap_or_default())
+                })
+            })
+            .map(String::as_str)
+    }
 }
 
 // Asian scripts often have no spaces between words. ASCII acronyms still

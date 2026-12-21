@@ -1,5 +1,6 @@
 //! Local catalog quality policy. Never expose these observations to a routed provider.
 use super::*;
+use crate::batch::Review;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -263,12 +264,20 @@ fn assess(input: &Value, reply: &Value, task: &str) -> Result<Value, &'static st
     }
     Ok(result)
 }
-async fn part(db: &PgPool, c: &Llm, id: i64, obs: &Value, task: &str, attempt: u8) -> Result<()> {
+async fn part(
+    db: &PgPool,
+    c: &Llm,
+    id: i64,
+    obs: &Value,
+    task: &str,
+    attempt: u8,
+    review: Option<&Review>,
+) -> Result<()> {
     let tag = model(c, task);
     let existing=sqlx::query_as::<_,(String,Value,Value)>("SELECT version,input,result FROM project_analyses
         WHERE project_id=$1 AND task=$2 AND provider='ollama' AND split_part(model,'@',1) IN ($3,$3||':latest')
-        AND input->'observations'->>'fetched_at'=$4 ORDER BY id DESC LIMIT 1")
-        .bind(id).bind(task).bind(tag).bind(obs["fetched_at"].as_str()).fetch_optional(db).await?;
+        AND (($5::text IS NULL AND input->'observations'->>'fetched_at'=$4) OR input#>>'{review,revision}'=$5) ORDER BY id DESC LIMIT 1")
+        .bind(id).bind(task).bind(tag).bind(obs["fetched_at"].as_str()).bind(review.map(|r|r.revision.to_string())).fetch_optional(db).await?;
     if let Some((v, i, r)) = existing
         && problem(&v, &i, &r).is_none()
     {
@@ -279,7 +288,7 @@ async fn part(db: &PgPool, c: &Llm, id: i64, obs: &Value, task: &str, attempt: u
     } else {
         "Кому могло бы пригодиться платное обучение или настройка этого проекта? Предложи конкретную услугу и назови потенциального покупателя."
     };
-    let input = json!({"objective":objective,"observations":obs});
+    let mut input = json!({"objective":objective,"observations":obs});
     let (version, identity, result) = if excerpt(obs).is_none() {
         tracing::info!(
             project = id,
@@ -317,6 +326,9 @@ async fn part(db: &PgPool, c: &Llm, id: i64, obs: &Value, task: &str, attempt: u
         (VERSION, identity, result)
     };
     validate(&result)?;
+    if let Some(r) = review {
+        input["review"] = json!(r);
+    }
     let fp = format!(
         "{:x}",
         Sha256::digest(format!("{version} ollama {tag} {input}"))
@@ -334,12 +346,23 @@ pub(crate) async fn analyze(
     id: i64,
     r: &RawProject,
     attempt: u8,
+    review: Option<&Review>,
 ) -> Result<()> {
     ensure!(c.provider == "ollama", "local Ollama only");
-    let obs = evidence(r);
+    let mut obs = evidence(r);
+    if review.is_some() {
+        for key in ["readme_as_of", "readme_stale"] {
+            if !r.data[key].is_null() {
+                obs[key] = r.data[key].clone();
+            }
+        }
+    }
     let mut failures = Vec::new();
     for task in TASKS {
-        if let Err(e) = part(db, c, id, &obs, task, attempt).await {
+        if review.is_some_and(|r| !r.tasks.iter().any(|t| t == task)) {
+            continue;
+        }
+        if let Err(e) = part(db, c, id, &obs, task, attempt, review).await {
             let reason = if let Some(http) = e.downcast_ref::<reqwest::Error>() {
                 if http.is_timeout() {
                     "timeout".into()

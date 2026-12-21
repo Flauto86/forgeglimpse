@@ -42,13 +42,14 @@ pub(super) fn complete_history(data: &mut Value, rows: &[Value], now: DateTime<U
 async fn commits(
     http: &Http,
     root: &str,
-    head: &str,
+    head: Option<&str>,
     now: DateTime<Utc>,
     days: i64,
 ) -> Option<u64> {
     let since = (now - Duration::days(days)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let until = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let url = format!("{root}/commits?sha={head}&since={since}&until={until}&per_page=1");
+    let sha = head.map(|sha| format!("sha={sha}&")).unwrap_or_default();
+    let url = format!("{root}/commits?{sha}since={since}&until={until}&per_page=1");
     let (body, headers) = http.json_headers(&url).await.ok()?;
     let rows = body.as_array()?;
     match rows.as_slice() {
@@ -136,12 +137,26 @@ pub(super) async fn collect(http: &Http, root: &str, data: &mut Value, now: Date
             .filter(|s| files::valid_sha(s))
             .map(str::to_owned)
     {
-        for days in PERIODS {
-            if let Some(n) = commits(http, root, &head, now, days).await {
-                data[format!("activity_commits_{days}d")] = json!(n);
-            } else {
-                partial(data, &format!("activity_commits_{days}d"));
-            }
+        windows(http, root, data, now, Some(&head)).await;
+    } else if pulls(http, root, data, now).await.is_none() {
+        partial(data, "activity_prs");
+    }
+}
+
+// Without a pinned head GitHub uses the default branch. The same upper
+// timestamp bounds both queries, excluding commits after the metadata read.
+pub(super) async fn windows(
+    http: &Http,
+    root: &str,
+    data: &mut Value,
+    now: DateTime<Utc>,
+    head: Option<&str>,
+) {
+    for days in PERIODS {
+        if let Some(n) = commits(http, root, head, now, days).await {
+            data[format!("activity_commits_{days}d")] = json!(n);
+        } else {
+            partial(data, &format!("activity_commits_{days}d"));
         }
     }
     if pulls(http, root, data, now).await.is_none() {

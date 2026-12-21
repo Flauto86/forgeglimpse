@@ -85,6 +85,7 @@ pub async fn repair(db: &PgPool, c: &Llm, name: &str, apply: bool) -> Result<()>
         id,
         run,
         attempts: 0,
+        review: None,
     }));
     ensure!(
         q.total == q.done + q.pending.len(),
