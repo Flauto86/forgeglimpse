@@ -6,7 +6,7 @@ pub(super) enum Event {
     Claim,
     Tick,
     Finished {
-        failure: Option<&'static str>,
+        failure: Option<String>,
         seconds: f64,
     },
 }
@@ -57,8 +57,13 @@ impl Queue {
         } else {
             None
         };
-        let (sample, error) = if let Event::Finished { failure, seconds } = event {
+        let (sample, error) = if let Event::Finished {
+            ref failure,
+            seconds,
+        } = event
+        {
             let msg = failure
+                .as_ref()
                 .zip(active)
                 .map(|(stage, id)| format!("#{id} · {stage}"));
             (

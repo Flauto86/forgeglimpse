@@ -113,6 +113,7 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/profile-draft", post(draft))
         .route("/api/draft-models", post(draft_models))
         .route("/api/project/{id}", get(project))
+        .route("/api/project/{id}/documents/{doc}", get(document))
         .route("/api/settings", post(settings))
         .merge(connections::router())
         .merge(queue::router())
@@ -300,13 +301,50 @@ async fn state(
         json!({"version":env!("CARGO_PKG_VERSION"),"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"profile_search":scan::profiles::overview(db,&c).await?,"projects":projects,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
     ))
 }
+async fn document(State(a): State<App>, Path((id, doc)): Path<(i64, i64)>) -> Output {
+    let body = sqlx::query_scalar::<_, String>(
+        "SELECT body FROM project_documents WHERE project_id=$1 AND id=$2",
+    )
+    .bind(id)
+    .bind(doc)
+    .fetch_optional(&a.db)
+    .await?
+    .ok_or(MISSING)?;
+    Ok(Json(json!({"body":body})))
+}
+
 async fn project(State(a): State<App>, Path(id): Path<i64>) -> Output {
     let p=sqlx::query_scalar::<_,Value>("SELECT (to_jsonb(p)-'current_data'-'canonical') || (p.current_data-'evidence') || jsonb_build_object('watched',w.canonical IS NOT NULL,'data',(p.current_data->'data')-'embedding') FROM projects p LEFT JOIN watchlist w USING(canonical) WHERE id=$1").bind(id).fetch_optional(&a.db).await?.ok_or(MISSING)?;
     let sources=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(s)-'raw_data'-'project_id' FROM project_sources s WHERE project_id=$1 ORDER BY fetched_at DESC LIMIT 100").bind(id).fetch_all(&a.db).await?;
     let history=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('fetched_at',fetched_at,'stars',raw_data->'data'->'stars','score',score) FROM project_snapshots JOIN project_scores USING(project_id,run_id) WHERE project_id=$1 ORDER BY fetched_at").bind(id).fetch_all(&a.db).await?;
-    let analyses=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(s)-'input'-'fingerprint' FROM project_analyses s WHERE project_id=$1 ORDER BY created_at DESC LIMIT 10").bind(id).fetch_all(&a.db).await?;
+    let rows=sqlx::query_as::<_,(Value,Value)>("SELECT to_jsonb(s)-'input'-'fingerprint', CASE WHEN task IN ('utility','commercial') AND provider='ollama' THEN input ELSE '{}'::jsonb END FROM project_analyses s WHERE project_id=$1 ORDER BY created_at DESC,id DESC LIMIT 10").bind(id).fetch_all(&a.db).await?;
+    let docs=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'path',path,'kind',kind,'quality',quality,'size',length(body),'date',captured_at,'digest',digest)
+      FROM project_documents WHERE project_id=$1 ORDER BY (kind='readme') DESC,path,captured_at DESC,id DESC LIMIT 100")
+        .bind(id).fetch_all(&a.db).await?;
+    let tree=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('state',state,'checked',checked_at,'summary',inventory-'paths',
+      'pending',(SELECT count(*) FROM library_jobs WHERE project_id=$1 AND due IS NOT NULL AND path<>''),
+      'skipped',(SELECT count(*) FROM library_jobs WHERE project_id=$1 AND due IS NULL AND path<>'' AND state NOT IN ('ready','unchanged','not_selected')))
+      FROM library_jobs WHERE project_id=$1 AND path=''").bind(id).fetch_optional(&a.db).await?;
+    let mut analyses = Vec::new();
+    for (mut row, input) in rows {
+        if row["provider"] == "ollama"
+            && matches!(row["task"].as_str(), Some("utility" | "commercial"))
+        {
+            let version = row["version"].as_str().unwrap_or_default();
+            let label = match version {
+                "catalog/2-insufficient" => "insufficient",
+                "catalog/2" => "screened",
+                _ if crate::llm::quality::problem(version, &input, &row["result"]).is_some() => {
+                    "flagged"
+                }
+                _ => "legacy",
+            };
+            row["quality"] = json!(label);
+        }
+        analyses.push(row);
+    }
     Ok(Json(
-        json!({"project":p,"sources":sources,"evidence":p["score"]["evidence"],"history":history,"analyses":analyses}),
+        json!({"project":p,"documents":docs,"tree":tree,"sources":sources,"evidence":p["score"]["evidence"],"history":history,"analyses":analyses}),
     ))
 }
 #[derive(Deserialize)]
@@ -442,6 +480,7 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     tx.commit().await?;
     let jobs = tokio::spawn(scan::profiles::worker(db.clone(), c.clone()));
     let scanner = tokio::spawn(schedule(db.clone(), c.clone()));
+    let readmes = tokio::spawn(crate::readmes::worker(db.clone(), c.clone()));
     let bot = c
         .telegram_ready()
         .then(|| tokio::spawn(telegram::worker(db.clone(), c.clone())));
@@ -453,6 +492,8 @@ pub async fn serve(db: PgPool, c: Config) -> Result<()> {
     let _ = jobs.await;
     scanner.abort();
     let _ = scanner.await;
+    readmes.abort();
+    let _ = readmes.await;
     if let Some(bot) = bot {
         bot.abort();
         let _ = bot.await;

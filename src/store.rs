@@ -1,4 +1,8 @@
-use crate::{config::Config, model::RawProject, scoring};
+use crate::{
+    config::{Config, Profile},
+    model::RawProject,
+    scoring,
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -90,6 +94,16 @@ pub async fn record(
     let id:i64=sqlx::query_scalar("INSERT INTO projects(canonical,name,url,last_seen,current_data,score) VALUES ($1,$2,$3,$4,$5,'{}') ON CONFLICT(canonical) DO UPDATE SET canonical=excluded.canonical RETURNING id")
  .bind(&key).bind(&r.name).bind(&r.url).bind(r.fetched_at).bind(Json(&r)).fetch_one(&mut *tx).await?;
     if let Some((score,Json(old)))=sqlx::query_as::<_,(Value,Json<RawProject>)>("SELECT score,raw_data FROM project_scores JOIN project_snapshots USING(project_id,run_id) WHERE project_id=$1 AND run_id=$2").bind(id).bind(run).fetch_optional(&mut *tx).await?{return Ok((id,score,old))}
+    for (path, sha, body) in std::mem::take(&mut r.documents) {
+        use sha2::{Digest, Sha256};
+        let (path, kind) = if path.to_lowercase().starts_with("readme") {
+            ("README", "readme")
+        } else {
+            (path.as_str(), "changelog")
+        };
+        let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
+        crate::readmes::library::archive(&mut tx, id, path, kind, &body, &hash, Some(&sha)).await?;
+    }
     for row in rows {
         sqlx::query("INSERT INTO project_sources VALUES($1,$2,$3,$4,$5) ON CONFLICT(project_id,source,evidence) DO UPDATE SET fetched_at=excluded.fetched_at,raw_data=excluded.raw_data")
  .bind(id).bind(&row.source).bind(&row.evidence).bind(row.fetched_at).bind(Json(row)).execute(&mut *tx).await?;
@@ -144,17 +158,55 @@ pub async fn record(
         }
     }
     if let Some(head)=r.data["head_sha"].as_str()&&let Some(v)=sqlx::query_scalar::<_,Value>("SELECT result FROM project_analyses WHERE project_id=$1 AND task='sandbox' AND input->>'head_sha'=$2 ORDER BY created_at DESC LIMIT 1").bind(id).bind(head).fetch_optional(&mut *tx).await?{r.data["sandbox_ok"]=v["sandbox_ok"].clone()}
-    let profiles: Vec<_> = active
-        .as_ref()
-        .map_or(&c.profiles, |j| &j.0)
-        .iter()
-        .filter(|p| p.matches(&r))
-        .map(|p| (p.id.clone(), p.priority))
-        .collect();
+    // Preserve lightweight evidence across metadata-only observations of
+    // the same revision, without writing cached text to historical snapshots.
+    let mut view = r.clone();
+    if view.data["readme"].is_null() {
+        let old: Value =
+            sqlx::query_scalar("SELECT current_data->'data' FROM projects WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let revision = ["pushed_at", "updated_at", "release"]
+            .iter()
+            .find(|&&k| old[k].is_string() || r.data[k].is_string());
+        if old["readme_digest"].is_string() && revision.is_some_and(|&k| old[k] == r.data[k]) {
+            for k in ["readme", "readme_as_of", "readme_digest"] {
+                view.data[k] = old[k].clone();
+            }
+        }
+    }
+    let (profiles, reasons) =
+        Profile::classify(active.as_ref().map_or(&c.profiles, |j| &j.0), &view);
     let matched: Vec<_> = profiles.iter().map(|p| p.0.as_str()).collect();
-    let score = scoring::evaluate(&r, &history, peers, &profiles, &c.scanner.denied_licenses);
-    sqlx::query("UPDATE projects SET last_seen=$7,current_data=$2,score=$3,matches=$4,name=$5,url=$6 WHERE id=$1 AND last_seen<=$7")
- .bind(id).bind(Json(&r)).bind(&score).bind(&matched).bind(&r.name).bind(&r.url).bind(r.fetched_at).execute(&mut *tx).await?;
+    let mut score = scoring::evaluate(
+        &view,
+        &history,
+        peers,
+        &profiles,
+        &c.scanner.denied_licenses,
+    );
+    if reasons != json!({}) {
+        score["profile_matches"] = reasons;
+    }
+    // Preserve an older excerpt only in the current view. A missing field means
+    // "not observed", whereas an explicit empty or redacted README supersedes it.
+    // Never associate the old excerpt with a newly observed file or commit SHA.
+    sqlx::query(
+        "UPDATE projects SET last_seen=$7,
+         current_data=CASE WHEN $2::jsonb->'data'->>'readme' IS NULL
+             AND btrim(current_data->'data'->>'readme') NOT IN ('', '[скрыто из-за возможных секретов]')
+         THEN jsonb_set($2, '{data}', ($2->'data') || jsonb_strip_nulls(jsonb_build_object(
+             'readme', current_data->'data'->'readme',
+             'readme_stale', true,
+             'readme_as_of', coalesce(current_data->'data'->'readme_as_of',
+                 current_data->'data'->'detail_as_of', current_data->'fetched_at'),
+             'readme_cached_sha', CASE WHEN current_data->'data'->>'readme_stale' = 'true'
+                 THEN current_data->'data'->'readme_cached_sha'
+                 ELSE current_data->'data'->'readme_sha' END)))
+         ELSE $2 END,score=$3,matches=$4,name=$5,url=$6 WHERE id=$1 AND last_seen<=$7",
+    )
+ .bind(id).bind(Json(&view)).bind(&score).bind(&matched).bind(&r.name).bind(&r.url).bind(r.fetched_at).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO project_snapshots VALUES($1,$2,$3,$4)")
         .bind(id)
         .bind(run)
@@ -229,25 +281,43 @@ fn identity() -> Result<()> {
 
 // Re-evaluate the current view only. Historical scores, observations and first/last seen stay immutable.
 pub async fn rematch(tx: &mut sqlx::PgConnection, c: &Config) -> Result<()> {
+    rematch_rows(tx, &c.profiles, &c.scanner.denied_licenses, None).await
+}
+
+pub(crate) async fn rematch_readme(tx: &mut sqlx::PgConnection, c: &Config, id: i64) -> Result<()> {
+    let active = sqlx::query_scalar::<_, Json<Vec<Profile>>>(
+        "SELECT value FROM settings WHERE key='profiles'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let profiles = active.as_ref().map_or(&c.profiles, |j| &j.0);
+    if profiles.iter().any(|p| !p.rules.is_empty()) {
+        rematch_rows(tx, profiles, &c.scanner.denied_licenses, Some(id)).await?;
+    }
+    Ok(())
+}
+
+async fn rematch_rows(
+    tx: &mut sqlx::PgConnection,
+    active: &[Profile],
+    denied: &[String],
+    only: Option<i64>,
+) -> Result<()> {
     let mut cursor = 0i64;
     let mut peers = None;
     loop {
-        let rows=sqlx::query_as::<_,(i64,Json<RawProject>,Vec<String>,Value)>(
-            "SELECT id,current_data,matches,coalesce(score->'profiles','[]') FROM projects WHERE id>$1 ORDER BY id LIMIT 200")
-            .bind(cursor).fetch_all(&mut *tx).await?;
+        let rows=sqlx::query_as::<_,(i64,Json<RawProject>,Vec<String>,Value,Value)>(
+            "SELECT id,current_data,matches,coalesce(score->'profiles','[]'),coalesce(score->'profile_matches','{}') FROM projects WHERE id>$1 AND ($2::bigint IS NULL OR id=$2) ORDER BY id LIMIT 200")
+            .bind(cursor).bind(only).fetch_all(&mut *tx).await?;
+        let finished = rows.len() < 200;
         if rows.is_empty() {
             break;
         }
-        for (id, Json(r), old, previous) in rows {
+        for (id, Json(r), old, previous, old_reasons) in rows {
             cursor = id;
-            let profiles: Vec<_> = c
-                .profiles
-                .iter()
-                .filter(|p| p.matches(&r))
-                .map(|p| (p.id.clone(), p.priority))
-                .collect();
+            let (profiles, reasons) = Profile::classify(active, &r);
             let matched: Vec<_> = profiles.iter().map(|p| p.0.clone()).collect();
-            if old == matched && previous == json!(profiles) {
+            if old == matched && previous == json!(profiles) && reasons == old_reasons {
                 continue;
             }
             if peers.is_none() {
@@ -257,19 +327,25 @@ pub async fn rematch(tx: &mut sqlx::PgConnection, c: &Config) -> Result<()> {
             }
             let history=sqlx::query_scalar::<_,Json<RawProject>>("SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND fetched_at<$2 AND fetched_at>$2-interval '34 days' ORDER BY fetched_at DESC")
                 .bind(id).bind(r.fetched_at).fetch_all(&mut *tx).await?.into_iter().map(|j|j.0).collect::<Vec<_>>();
-            let score = scoring::evaluate(
+            let mut score = scoring::evaluate(
                 &r,
                 &history,
                 peers.as_deref().unwrap_or_default(),
                 &profiles,
-                &c.scanner.denied_licenses,
+                denied,
             );
+            if reasons != json!({}) {
+                score["profile_matches"] = reasons;
+            }
             sqlx::query("UPDATE projects SET matches=$2,score=$3 WHERE id=$1")
                 .bind(id)
                 .bind(matched)
                 .bind(score)
                 .execute(&mut *tx)
                 .await?;
+        }
+        if finished {
+            break;
         }
     }
     Ok(())

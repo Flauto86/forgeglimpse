@@ -1,3 +1,4 @@
+mod details;
 pub mod profiles;
 use crate::{
     config::{Config, Profile},
@@ -68,6 +69,7 @@ async fn github(
 ) -> Result<Vec<RawProject>> {
     let g = Github::new(http, "https://api.github.com");
     let limit = c.scanner.max_projects_per_source;
+    let mut detail_count = 0;
     let mut rows = vec![];
     let mut failed = false;
     let mut names = if let Some(name) = only {
@@ -131,16 +133,13 @@ async fn github(
         // Revisit recent candidates, even when they have left the discovery window.
         let previous:Vec<String>=sqlx::query_scalar("SELECT name FROM projects WHERE current_data->>'source'='github' AND last_seen<now()-interval '20 hours' ORDER BY (score->>'total')::int DESC,last_seen LIMIT 3").fetch_all(db).await?;
         names.extend(previous);
-        let mut candidates: Vec<_> = rows.iter().collect();
-        candidates.sort_by_key(|r| std::cmp::Reverse(r.data["stars"].as_i64()));
-        let mut distinct = HashSet::new();
-        names.extend(
-            candidates
-                .iter()
-                .filter(|r| distinct.insert(r.url.clone()))
-                .map(|r| r.name.clone())
-                .take(c.scanner.detail_limit),
-        );
+        let fresh: Vec<_> = rows
+            .iter()
+            .filter_map(|r| store::repo(&r.name).ok())
+            .collect();
+        let planned = details::plan(db, &fresh, c.scanner.detail_limit.min(limit)).await?;
+        detail_count = planned.len();
+        names.splice(..0, planned);
     }
     names.extend(signals.iter().map(|(name, _, _)| name.clone()));
     let priority: HashSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
@@ -151,7 +150,9 @@ async fn github(
         .take(limit)
         .enumerate()
     {
-        let res = if only.is_some() || i < c.scanner.detail_limit {
+        let res = if only.is_some() || i < detail_count {
+            // Count failed HTTP attempts too, so one inaccessible repo cannot block the queue.
+            details::attempted(db, &name).await?;
             g.detail(&name).await
         } else {
             g.watch(&name).await

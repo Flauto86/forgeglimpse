@@ -74,6 +74,9 @@ impl Profile {
 }
 
 fn contains(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
     text.match_indices(word).any(|(i, _)| {
         !text[..i]
             .chars()
@@ -84,6 +87,16 @@ fn contains(text: &str, word: &str) -> bool {
                 .next()
                 .is_some_and(char::is_alphanumeric)
     })
+}
+
+// Match phrases in repository slugs, tags and prose without losing C++, .NET, etc.
+fn normalized(value: &str) -> String {
+    value
+        .to_lowercase()
+        .replace(['-', '_', '‐', '‑', '–'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 static MESSENGER: LazyLock<Regex> = LazyLock::new(|| {
@@ -97,47 +110,161 @@ static MESSENGER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn matches(p: &Profile, r: &RawProject) -> bool {
-    let name = r.name.to_lowercase();
-    let text = format!(
-        "{name} {} {}",
-        r.data["description"].as_str().unwrap_or_default(),
-        r.data["topics"]
-    )
-    .to_lowercase();
+    // Neither the repository owner nor a phrase spanning two fields is evidence.
+    let name = r.name.rsplit('/').next().unwrap_or_default();
+    let description = r.data["description"].as_str().unwrap_or_default();
+    let tags: Vec<_> = r.data["topics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str())
+        .map(normalized)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let content = format!(
+        "{}\n{}\n{}",
+        normalized(name),
+        normalized(description),
+        tags.join("\n")
+    );
     if p.exclude
         .iter()
-        .any(|term| contains(&text, &term.to_lowercase()))
+        .any(|term| contains(&content, &normalized(term)))
     {
         return false;
     }
-    // A repository owner is not evidence of a platform integration.
-    let content = &text[name.rfind('/').map_or(0, |i| i + 1)..];
-    p.keywords
-        .iter()
-        .chain(&p.synonyms)
-        .chain(&p.topics)
-        .any(|term| {
-            let word = term.trim().to_lowercase();
-            match p.platform_for(&word) {
-                Some(Platform::Avito) => contains(content, "avito") || contains(content, "авито"),
-                Some(Platform::Vk) => [
-                    "vk",
-                    "вк",
-                    "вконтакте",
-                    "vkontakte",
-                    "vkbot",
-                    "vkapi",
-                    "vkbottle",
-                ]
-                .iter()
-                .any(|t| contains(content, t)),
-                Some(Platform::Messenger) => MESSENGER.is_match(content),
-                None => contains(&text, &word),
-            }
-        })
-        || p.languages
+    let content = content.as_str();
+    p.keywords.iter().chain(&p.synonyms).any(|term| {
+        let word = normalized(term);
+        match p.platform_for(&word) {
+            Some(Platform::Avito) => contains(content, "avito") || contains(content, "авито"),
+            Some(Platform::Vk) => [
+                "vk",
+                "вк",
+                "вконтакте",
+                "vkontakte",
+                "vkbot",
+                "vkapi",
+                "vkbottle",
+            ]
             .iter()
-            .any(|l| l.eq_ignore_ascii_case(r.data["language"].as_str().unwrap_or_default()))
+            .any(|t| contains(content, t)),
+            Some(Platform::Messenger) => MESSENGER.is_match(content),
+            None => contains(content, &word),
+        }
+    }) || p.topics.iter().any(|term| tags.contains(&normalized(term)))
+        || p.languages.iter().any(|l| {
+            l.trim()
+                .eq_ignore_ascii_case(r.data["language"].as_str().unwrap_or_default())
+        })
+}
+
+// Asian scripts often have no spaces between words. ASCII acronyms still
+// need real boundaries (e.g. OMR must not match "tomorrow").
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(from = "String", into = "String")]
+pub struct Phrase {
+    pub raw: String,
+    #[serde(skip)]
+    needle: String,
+    #[serde(skip)]
+    unsegmented: bool,
+}
+impl From<Phrase> for String {
+    fn from(t: Phrase) -> Self {
+        t.raw
+    }
+}
+impl From<String> for Phrase {
+    fn from(raw: String) -> Self {
+        let needle = normalized(&raw);
+        let unsegmented = needle.chars().any(
+            |c| matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{ac00}'..='\u{d7af}'),
+        );
+        Self {
+            raw,
+            needle,
+            unsegmented,
+        }
+    }
+}
+impl Phrase {
+    fn found(&self, haystack: &str) -> bool {
+        if self.unsegmented {
+            haystack.contains(&self.needle)
+        } else {
+            contains(haystack, &self.needle)
+        }
+    }
+}
+
+pub(crate) struct Evidence {
+    meta: String,
+    doc: String,
+}
+impl Evidence {
+    pub(crate) fn new(r: &RawProject) -> Self {
+        let mut fields = vec![
+            r.name.rsplit('/').next().unwrap_or_default(),
+            r.data["description"].as_str().unwrap_or_default(),
+        ];
+        fields.extend(
+            r.data["topics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str()),
+        );
+        let meta = fields
+            .into_iter()
+            .map(normalized)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = r.data["readme"].as_str().unwrap_or_default();
+        let doc = if r.data["readme_stale"] == true || text == "[скрыто из-за возможных секретов]"
+        {
+            String::new()
+        } else {
+            normalized(text)
+        };
+        Self { meta, doc }
+    }
+
+    pub(crate) fn find(&self, p: &Profile) -> Option<serde_json::Value> {
+        if p.exclude
+            .iter()
+            .any(|t| contains(&self.meta, &normalized(t)))
+        {
+            return None;
+        }
+        for rule in &p.rules {
+            if rule.none.iter().any(|t| t.found(&self.meta)) {
+                continue;
+            }
+            for (source, text) in [("metadata", &self.meta), ("readme", &self.doc)] {
+                if text.is_empty() {
+                    continue;
+                }
+                let terms: Option<Vec<_>> = rule
+                    .all
+                    .iter()
+                    .map(|g| g.iter().find(|term| term.found(text)))
+                    .collect();
+                if let Some(terms) = terms {
+                    if source == "readme"
+                        && (rule.none.iter().any(|t| t.found(text))
+                            || p.exclude.iter().any(|t| contains(text, &normalized(t))))
+                    {
+                        continue;
+                    }
+                    return Some(
+                        serde_json::json!({"label":rule.label,"adapt":rule.adapt,"source":source,"terms":terms}),
+                    );
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +285,112 @@ mod tests {
         let mut r = RawProject::new("github", name, "https://example.org/project", "test");
         r.data["description"] = description.into();
         r
+    }
+
+    #[test]
+    fn grouped_evidence_requires_context_and_respects_exclusions() {
+        let mut p = profile(&["attention"]);
+        let rules = serde_json::json!([
+            {"label":"Direct","all":[["gaze tracking","視線追跡"],["webcam","camera","カメラ"]],"none":["mock"],"adapt":false},
+            {"label":"Component","all":[["pupil detection"]],"adapt":true,"none":[]}
+        ]);
+        p.rules = serde_json::from_value(rules.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&p.rules).unwrap(), rules);
+        assert!(p.validate().is_ok());
+        assert!(!p.matches(&project("eye/gaze-tracking", "attention transformer")));
+        assert!(!p.matches(&project("gaze-tracking/webcam", "camera")));
+        assert!(!p.matches(&project("a/mock", "Gaze tracking webcam")));
+        assert!(p.matches(&project("a/test", "カメラによる視線追跡")));
+        let mut r = project("a/test", "camera");
+        r.data["readme"] = "Pupil detection".into();
+        let (_, why) = Profile::classify(std::slice::from_ref(&p), &r);
+        assert_eq!(why[&p.id]["adapt"], true);
+        r.data["readme"] = "Webcam gaze-tracking".into();
+        assert!(p.matches(&r));
+        r.data["readme_stale"] = true.into();
+        assert!(!p.matches(&r));
+        p.rules[0].all.clear();
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn phrases_stay_inside_one_field_and_exclusions_use_the_same_rules() {
+        let mut p = profile(&["music teacher"]);
+        p.synonyms.push("ear training".into());
+        p.exclude.push("course homework".into());
+        for name in [
+            "org/music_teacher",
+            "org/music-teacher",
+            "org/Ear-Training-Companion",
+        ] {
+            assert!(p.matches(&project(name, "")));
+        }
+        assert!(p.matches(&project(
+            "org/Ohrin",
+            "Local Python/ML ear-training workbench"
+        )));
+        assert!(p.matches(&project("org/course", "Ear‑training")));
+        assert!(!p.matches(&project("org/music", "teacher assistant")));
+        assert!(!p.matches(&project("music-teacher/unrelated", "")));
+        assert!(!p.matches(&project("org/music-teacher", "Course_Homework")));
+        assert!(!p.matches(&project("org/gear-training", "")));
+        let mut r = project("org/example", "");
+        r.data["topics"] = serde_json::json!(["ear", "training"]);
+        assert!(!p.matches(&r));
+        r.data["topics"] = serde_json::json!(["ear-training"]);
+        assert!(p.matches(&r));
+    }
+
+    #[test]
+    fn image_classification_is_not_mineralogy() {
+        let cfg = super::super::Config::load().unwrap();
+        let mut vision = profile(&["computer vision"]);
+        vision.topics.push("image-classification".to_owned());
+        let minerals = profile(&["mineralogy", "gemstone classifier"]);
+        // Exercise the actual installed profiles when present and the same rule
+        // with a minimal pair in the smaller public starter configuration.
+        let minerals = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == "minerals")
+            .unwrap_or(&minerals);
+        let vision = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == "vision")
+            .unwrap_or(&vision);
+        let mut mri = project("GlobaMove/brain-mri-tumor-softmax", "");
+        mri.source = "huggingface".into();
+        mri.data["topics"] = serde_json::json!([
+            "keras",
+            "medical-imaging",
+            "brain-mri",
+            "cnn",
+            "research",
+            "image-classification",
+            "license:gpl-3.0",
+            "region:us"
+        ]);
+        assert!(!minerals.matches(&mri));
+        assert!(vision.matches(&mri));
+        let stones = project(
+            "rieseflo/gemstone-classifier",
+            "Identify gemstones from photos",
+        );
+        assert!(minerals.matches(&stones));
+    }
+
+    #[test]
+    fn topic_rules_require_a_whole_tag() {
+        let mut p = profile(&["edtech"]);
+        p.topics = vec!["education".into(), "music theory".into()];
+        let mut r = project("org/education", "A demo for research and education");
+        r.data["topics"] = serde_json::json!(["education-policy"]);
+        assert!(!p.matches(&r));
+        r.data["topics"] = serde_json::json!(["Music-Theory"]);
+        assert!(p.matches(&r));
+        p.exclude.push("music-theory".into());
+        assert!(!p.matches(&r));
     }
 
     #[test]

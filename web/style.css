@@ -308,3 +308,5 @@ legend {font-weight:600;font-size:14px;padding:0 6px}
   .ai-task {grid-template-columns:1fr}
   .ai-task .plan-usage {grid-column:1}
 }
+
+.document-body {max-height: 32rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; color: inherit; font-size: .92rem;}

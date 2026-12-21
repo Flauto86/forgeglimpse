@@ -8,6 +8,7 @@ use std::{
 };
 
 mod terms;
+pub(crate) use terms::Evidence;
 
 pub const SOURCES: &[&str] = &[
     "github",
@@ -22,8 +23,44 @@ pub const SOURCES: &[&str] = &[
     "reddit",
     "rss",
 ];
+pub(crate) type PathSignals = std::collections::BTreeMap<String, Vec<String>>;
+
+fn path_signals(path: &std::path::Path) -> Result<PathSignals> {
+    let mut rules: PathSignals = match fs::read(path) {
+        Ok(bytes) => {
+            ensure!(bytes.len() <= 131072, "path signals file too large");
+            serde_json::from_slice(&bytes).context("invalid config/path-signals.json")?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathSignals::from([
+            ("storage".into(), vec!["sqlite".into(), "postgres".into()]),
+            (
+                "accessibility".into(),
+                vec!["screen_reader".into(), "accessibility".into()],
+            ),
+        ]),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(rules.len() <= 64, "too many path signal groups");
+    for (label, keys) in &mut rules {
+        ensure!(
+            !label.trim().is_empty() && label.len() <= 80 && (1..=128).contains(&keys.len()),
+            "invalid path signal group"
+        );
+        for key in keys {
+            ensure!(
+                !key.trim().is_empty() && key.len() <= 128,
+                "invalid path signal"
+            );
+            *key = key.trim().to_lowercase().replace('-', "_");
+        }
+    }
+    Ok(rules)
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Config {
+    #[serde(skip)]
+    pub(crate) path_signals: std::sync::Arc<PathSignals>,
     #[serde(skip)]
     pub setup_complete: bool,
     #[serde(skip)]
@@ -94,9 +131,40 @@ pub struct Profile {
     pub priority: i32,
     pub sources: Vec<String>,
     pub interval_minutes: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+}
+
+/// Ordered alternatives. Every group requires at least one literal phrase.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub label: String,
+    pub all: Vec<Vec<terms::Phrase>>,
+    #[serde(default)]
+    pub none: Vec<terms::Phrase>,
+    #[serde(default)]
+    pub adapt: bool,
 }
 impl Profile {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.rules.len() <= 30
+                && self.rules.iter().all(|rule| {
+                    !rule.label.trim().is_empty()
+                        && rule.label.len() <= 256
+                        && (1..=8).contains(&rule.all.len())
+                        && rule.all.iter().all(|g| (1..=150).contains(&g.len()))
+                        && rule.none.len() <= 150
+                        && rule
+                            .all
+                            .iter()
+                            .flatten()
+                            .chain(&rule.none)
+                            .all(|t| !t.raw.trim().is_empty() && t.raw.len() <= 160)
+                }),
+            "profile rules"
+        );
         ensure!(
             !self.id.is_empty()
                 && self.id.len() <= 50
@@ -141,7 +209,7 @@ impl Profile {
     pub fn accepts(&self, source: &str) -> bool {
         self.sources.iter().any(|s| s == "*" || s == source)
     }
-    pub fn matches(&self, r: &RawProject) -> bool {
+    fn eligible(&self, r: &RawProject) -> bool {
         let d = &r.data;
         if !self.accepts(&r.source)
             && !d["sources"]
@@ -160,7 +228,40 @@ impl Profile {
         } else if self.min_age > 0 {
             return false;
         }
-        terms::matches(self, r)
+        true
+    }
+    pub fn matches(&self, r: &RawProject) -> bool {
+        self.eligible(r)
+            && if self.rules.is_empty() {
+                terms::matches(self, r)
+            } else {
+                Evidence::new(r).find(self).is_some()
+            }
+    }
+    pub(crate) fn classify(
+        profiles: &[Self],
+        r: &RawProject,
+    ) -> (Vec<(String, i32)>, serde_json::Value) {
+        let mut evidence = None;
+        let mut details = serde_json::json!({});
+        let mut hits = vec![];
+        for p in profiles {
+            if !p.eligible(r) {
+                continue;
+            }
+            if p.rules.is_empty() {
+                if !terms::matches(p, r) {
+                    continue;
+                }
+            } else {
+                let Some(reason) = evidence.get_or_insert_with(|| Evidence::new(r)).find(p) else {
+                    continue;
+                };
+                details[&p.id] = reason;
+            }
+            hits.push((p.id.clone(), p.priority));
+        }
+        (hits, details)
     }
 }
 
@@ -233,6 +334,7 @@ impl Config {
             fs::read_to_string("config/profiles.toml")?
         ))
         .map_err(|e: toml::de::Error| anyhow::anyhow!("config TOML: {}", e.message()))?;
+        c.path_signals = std::sync::Arc::new(path_signals("config/path-signals.json".as_ref())?);
         c.mode = "standard".into();
         if let Ok(url) = env::var("OLLAMA_URL")
             && c.llm.provider == "ollama"

@@ -1,5 +1,6 @@
 //! Collect public repositories only. Optional endpoint failures leave holes, never invented zeroes.
 mod files;
+pub(crate) use files::{clean, sensitive};
 mod packages;
 
 use crate::{
@@ -250,7 +251,11 @@ impl Github {
             .map(str::to_owned)
         {
             let tree = data["tree_sha"].as_str().unwrap_or(&sha).to_owned();
-            if self.files(root, &tree, data).await.is_err() {
+            if self
+                .files(root, &tree, data, &mut p.documents)
+                .await
+                .is_err()
+            {
                 partial(data, "tree");
             }
             if data["ci"] == true {

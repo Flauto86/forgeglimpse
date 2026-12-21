@@ -67,6 +67,17 @@ const date = t => t && Number.isFinite(Date.parse(t)) ? formatter.format(new Dat
 const srcName = k => Object.hasOwn(sources,k) ? sources[k] : k;
 const profileName = id => state.profiles.find(x=>x.id===id)?.title || id;
 const profileList = p => p.matches.map(profileName).join(", ") || t("No matches","Нет совпадений");
+function matchNote(reason){
+  const source=reason.source==="readme"?"README":t("Project metadata","Карточка");
+  return [reason.adapt?t("For adaptation","Для адаптации"):t("Direct match","Прямое совпадение"),reason.label,source,reason.terms.join(" + ")].join(" · ");
+}
+function licenseHint(value){
+  const id=String(value||"").trim().toUpperCase();
+  if(/^CC-BY-NC(?:-SA|-ND)?-\d\.\d$/.test(id))return t("Non-commercial license","Некоммерческая лицензия");
+  if(/^(?:AGPL|GPL|LGPL|MPL|EPL)-\d\.\d(?:-ONLY|-OR-LATER)?$/.test(id))return t("Check copyleft obligations","Проверить обязательства копилефта");
+  if(/^(?:MIT|ISC|BSD-[23]-CLAUSE|APACHE-2\.0|CC0-1\.0|UNLICENSE)$/.test(id))return t("Permissive · check terms","Разрешительная · проверить условия");
+  return t("Terms unverified","Условия не установлены");
+}
 const unique = arr => [...new Set(arr.filter(Boolean))].sort((a,b)=>a.localeCompare(b,locale));
 const selected = new Set();
 const filters = {};
@@ -237,6 +248,9 @@ function projectRow(p) {
     document.querySelector("#comparison").replaceChildren(compareLink());
   });
   const about=el("td","",projectLink(p),el("div","desc",d.description),el("div","meta",el("span","source",srcName(p.source)),d.license?"· "+d.license:null,"· "+date(p.first_seen)));
+  const profile=filters[route()]?.profile;
+  const reason=p.score.profile_matches?.[profile];
+  if(reason)about.append(el("div","hint",matchNote(reason)),el("div","hint",t("Commercial use · ","Коммерческое использование · ")+licenseHint(d.license)));
   const cell=(cls,label,v)=>{const td=el("td",cls,v);td.dataset.label=label;return td};
   return el("tr","",el("td","",check),about,
     cell("",t("Language","Язык"),d.language||"—"),cell("num",t("Stars","Звёзды"),num(d.stars)),
@@ -279,7 +293,7 @@ function list(watched) {
   }
   const k=watched?"watch":"projects";
   const f=filters[k]??={sort:state.preferences.mode==="business"?"commercial":"score"};
-  if(profileId)f.profile=profileId;
+  if(profileId&&f.profile!==profileId){f.profile=profileId;f.matchKind=""}
   const controls=el("div","filters"),bar=el("div","row bar"),results=el("div");
   function setProfilePath(id){
     if(!watched)history.replaceState(null,"",id?"#projects/"+id:"#projects");
@@ -291,8 +305,9 @@ function list(watched) {
   function choose(key,label,options,all) {
     const s=select(all?[["",all],...options]:options,f[key]??"");f[key]=s.value;
     s.onchange=()=>{f[key]=s.value;if(key==="profile"){
-      setProfilePath(s.value);
+      f.matchKind="";setProfilePath(s.value);
       if(!watched&&state.total>3000){page=0;reload(revision);return}
+      page=0;render();return;
     }page=0;refresh()};
     return el("label","",label,s);
   }
@@ -306,6 +321,10 @@ function list(watched) {
     choose("category",t("Category","Категория"),unique(base.map(p=>p.score.category)).map(c=>[c,categoryName(c)]),t("All categories","Все категории")),
     el("label","threshold",t("Min score","Оценка от"),threshold),button(t("Reset","Сбросить"),reset,"flat")
   );
+  const hasRules=state.profiles.find(x=>x.id===f.profile)?.rules?.length;
+  if(hasRules){
+    controls.append(choose("matchKind",t("Match","Совпадение"),[["direct",t("Direct","Прямые")],["adapt",t("For adaptation","Для адаптации")]],t("All matches","Все совпадения")));
+  }else f.matchKind="";
   const progress=el("div","profile-progress meta");
   progress.setAttribute("role","status");
   function drawProgress(){
@@ -326,6 +345,7 @@ function list(watched) {
       (!q||[p.name,p.data.description,...p.data.topics||[]].join(" ").toLowerCase().includes(q))&&
       (!f.source||p.source===f.source||p.data.sources?.includes(f.source))&&
       (!f.language||p.data.language===f.language)&&(!f.profile||p.matches.includes(f.profile))&&
+      (!f.matchKind||p.score.profile_matches?.[f.profile]?.adapt===(f.matchKind==="adapt"))&&
       (!f.category||p.score.category===f.category)&&p.score.total>=Number(f.min||0)
     );
     function value(p){
@@ -420,6 +440,52 @@ function chart(history,label,get){
   box.append(plot,el("div","row hint",date(history[0].fetched_at),date(history.at(-1).fetched_at)));
   return box;
 }
+function documentPanel(id,{documents=[],tree}){
+  const result=panel(t("Documentation and repository structure","Документация и структура репозитория"));
+  const info=tree?.summary;
+  if(tree){
+    const labels={pending:t("Queued","В очереди"),ready:t("Indexed","Проверено"),unchanged:t("Unchanged","Без изменений"),
+      partial:t("Partial index","Частичная проверка"),limited:t("API limit, waiting","Пауза по лимиту API"),
+      unavailable:t("Unavailable","Нет доступа"),error:t("Request failed","Ошибка запроса"),
+      missing:t("Not found","Не найдено"),invalid:t("Invalid response","Некорректный ответ"),oversize:t("Size limit","Превышен лимит размера"),unsupported:t("Unsupported address","Адрес не поддерживается")};
+    result.append(el("p","hint",[labels[tree.state]||tree.state,date(tree.checked),
+      t("Documents queued · ","Файлов в очереди · ")+num(tree.pending),t("Skipped · ","Пропущено · ")+num(tree.skipped)].join("  ·  ")));
+  }
+  if(info){
+    result.append(el("p","",t("Files indexed · ","Файлов в индексе · ")+num(info.files),
+      info.incomplete?t(" · Partial tree"," · Дерево получено частично"):"",
+      info.paths_limited?t(" · Path list shortened"," · Список путей сокращён"):""));
+    if(info.examples?.length){
+      result.append(el("details","box",el("summary","",t("Relevant paths","Тематические пути")+" · "+num(info.examples.length)),
+        el("p","hint",t("File names suggest relevance. Features have not been tested.","Названия файлов указывают на возможную связь с профилем. Функции не тестировались.")),
+        ...info.examples.map(x=>el("p","hint",x.tags.join(", ")+" · "+x.path))));
+    }
+  }
+  const seen=new Set();
+  for(const doc of documents){
+    const old=seen.has(doc.path);
+    seen.add(doc.path);
+    const body=el("div","hint");
+    const part=el("details","box",el("summary","",[doc.path,doc.quality==="excerpt"?t("Saved excerpt","Сохранённый фрагмент"):null,
+      old?t("Previous version","Предыдущая версия"):null,num(doc.size)+t(" characters"," симв."),date(doc.date)].filter(Boolean).join(" · ")),body);
+    let loaded=false;
+    part.ontoggle=async()=>{
+      if(!part.open||loaded)return;
+      loaded=true;
+      body.textContent=t("Loading…","Загрузка…");
+      try{
+        const data=await api("project/"+id+"/documents/"+doc.id);
+        body.replaceChildren(el("pre","document-body",data.body));
+      }catch{
+        loaded=false;
+        body.textContent=t("Could not load. Reopen to retry.","Не удалось загрузить. Закройте и откройте ещё раз.");
+      }
+    };
+    result.append(part);
+  }
+  if(!documents.length)result.append(el("p","hint",t("No saved documents yet.","Сохранённых документов пока нет.")));
+  return result;
+}
 async function detail(id,rev){
   main.append(empty(t("Loading project…","Загрузка проекта…")));
   const response=await api("project/"+id);
@@ -438,6 +504,14 @@ async function detail(id,rev){
     el("div","box",facts({[t("Age in days","Возраст, дней")]:num(m.age_days),[t("Language","Язык")]:d.language,[t("License","Лицензия")]:d.license,[t("Stars","Звёзды")]:num(d.stars),[t("Last 24 hours","За 24 часа")]:delta(m.growth_1d),[t("Last 7 days","За 7 дней")]:delta(m.growth_7d),[t("Last 30 days","За 30 дней")]:delta(m.growth_30d),[t("Last commit","Последний коммит")]:date(d.last_commit_at),[t("Active contributors","Активные авторы")]:num(d.active_contributors),[t("Release","Релиз")]:d.release,[t("Release date","Дата релиза")]:date(d.last_release_at),[t("Forks","Форки")]:num(d.forks),[t("Package downloads","Загрузки пакета")]:num(d.downloads),[t("Docker pulls","Скачивания образа")]:num(d.pulls),[t("Open issues","Открытые задачи")]:num(d.issues),[t("Open PRs","Открытые PR")]:num(d.prs)})),
     el("p","box",el("strong","",t("Profiles · ","Профили · ")),profileList(p))
   );
+  if(s.profile_matches){
+    overview.append(el("h3","",t("Matching criteria","Почему проект попал в профиль")),
+      ...Object.entries(s.profile_matches).map(([id,reason])=>el("p","",link("#projects/"+id,profileName(id))," · ",matchNote(reason))),
+      el("p","hint",t("Matches reflect claims in the catalog, not tested capabilities.","Основание — описание проекта. Функции требуют проверки.")),
+      el("h3","",t("Commercial use","Коммерческое использование")),
+      el("p","",licenseHint(d.license)," · ",link(p.url,d.license||t("Project page","Страница проекта"))," · ",date(p.last_seen)),
+      el("p","hint",t("Preliminary license identifier only. Check code, weights, datasets, media and dependencies separately.","Предварительно по идентификатору лицензии на дату наблюдения. Условия для кода, весов, данных, медиа и зависимостей нужно проверять отдельно.")));
+  }
   if(d.partial_errors?.length)overview.append(el("p","hint",t("Missing data · ","Неполные данные · ")+d.partial_errors.join(", ")));
   if(d.detail_as_of)overview.append(el("p","hint",t("Last detailed check · ","Последняя подробная проверка · ")+date(d.detail_as_of)));
   const rationale=panel(t("Score breakdown","Почему такая оценка"),bullets(s.reasons),el("p","hint",s.unknowns));
@@ -450,11 +524,17 @@ async function detail(id,rev){
     el("td","",date(x.fetched_at)),el("td","",num(x.stars)),el("td","",num(total(x))),
     el("td","",categoryName(x.score?.category)||"—"),el("td","",x.score?.reasons?el("details","",el("summary","",t("Reasons","Причины")),bullets(x.score.reasons)):"—")
   )));
-  main.append(overview,el("div","grid detail",rationale,usefulness),
+  main.append(overview,...(response.tree||response.documents?.length?[documentPanel(id,response)]:[]),el("div","grid detail",rationale,usefulness),
     panel(t("History","История наблюдений"),el("div","grid box",chart(history,t("Stars","Звёзды"),x=>x.stars),chart(history,t("Score","Оценка"),total)),el("div","history",historyTable)));
+  const qualityLabel={
+    insufficient:t("Insufficient evidence · generation skipped","Недостаточно данных · без генерации"),
+    screened:t("Automated checks passed","Пройдены автоматические проверки"),
+    flagged:t("Previous analysis · needs review","Прежний разбор · требует проверки"),
+    legacy:t("Previous analysis","Прежний разбор")
+  };
   if(analyses.length)main.append(panel(t("Analysis","Анализ модели"),analyses.map(a=>el("details","box",
-    el("summary","",[a.task,a.model,date(a.created_at)].join(" · ")),
-    Object.entries(a.result).map(([k,v])=>el("p","",el("strong","",({inference:t("Inference","Вывод"),hypothesis:t("Hypothesis","Гипотеза"),unknown:t("Unknown","Неизвестно"),checks:t("Checks","Проверить")})[k]||k," · "),typeof v==="string"?v:JSON.stringify(v)))
+    el("summary","",[({utility:t("Use case","Применение"),commercial:t("Demand","Спрос")})[a.task]||a.task,qualityLabel[a.quality],a.quality==="insufficient"?null:a.model,date(a.created_at)].filter(Boolean).join(" · ")),
+    Object.entries(a.result).map(([k,v])=>el("p","",el("strong","",({inference:a.quality==="screened"||a.quality==="insufficient"?t("Source","Источник"):t("Inference","Вывод"),hypothesis:t("Hypothesis","Гипотеза"),unknown:t("Unknown","Неизвестно"),checks:t("Checks","Проверить")})[k]||k," · "),typeof v==="string"?v:JSON.stringify(v)))
   ))));
   main.append(panel(t("Sources","Источники"),links.length?links.map(x=>el("p","",link(x.evidence,[srcName(x.source)," · ",date(x.fetched_at)," ↗"]))):link(response.evidence||p.url,t("View source","Перейти к данным"))));
 }
@@ -614,13 +694,20 @@ function wizard(){
 
 const ranges={priority:[1,10],min_age:[0,36500],max_age:[0,36500],interval_minutes:[1,525600]};
 const termKeys=["keywords","synonyms","topics","languages","exclude"];
-const profileKeys=["id","title",...termKeys,...Object.keys(ranges),"sources"];
+const profileKeys=["id","title",...termKeys,...Object.keys(ranges),"sources","rules"];
 const byteLength=value=>new TextEncoder().encode(value).length;
 const invalidProfile=t("Check the name, unique ID (A–Z, a–z, digits, - or _), keywords, sources and ranges.","Проверьте название, уникальный код из латинских букв, цифр, дефиса или подчёркивания, ключевые слова, источники и диапазоны.");
 const profileLimit=t("You can have up to 100 profiles.","Можно добавить до 100 профилей.");
 
+function validRules(rules){
+  const terms=g=>Array.isArray(g)&&g.length<=150&&g.every(x=>typeof x==="string"&&x.trim()&&byteLength(x)<=160);
+  return rules===undefined||Array.isArray(rules)&&rules.length<=30&&rules.every(r=>
+    r&&typeof r.label==="string"&&r.label.trim()&&byteLength(r.label)<=256&&Array.isArray(r.all)&&
+    r.all.length&&r.all.length<=8&&r.all.every(g=>terms(g)&&g.length)&&terms(r.none??[])&&
+    (r.adapt===undefined||typeof r.adapt==="boolean"));
+}
 function validProfile(p){
-  return p&&typeof p.id==="string"&&/^[A-Za-z0-9_-]{1,50}$/.test(p.id)&&
+  return p&&validRules(p.rules)&&typeof p.id==="string"&&/^[A-Za-z0-9_-]{1,50}$/.test(p.id)&&
     typeof p.title==="string"&&p.title.trim()&&byteLength(p.title)<=256&&
     termKeys.every(k=>Array.isArray(p[k])&&p[k].every(s=>typeof s==="string"&&s.trim()&&byteLength(s)<=128&&!/["\n\r]/.test(s)))&&
     p.keywords.length&&Array.isArray(p.sources)&&p.sources.length&&
@@ -1252,7 +1339,7 @@ function profileEditor(profiles,prefs,reserved=[],enabled){
       field.required=basic;
       field.setAttribute("aria-label",label);
       field.setAttribute("aria-describedby","hint-"+key);
-      const hint=el("span","hint",hints[key]);hint.id="hint-"+key;
+      const hint=el("span","hint",p.rules?.length&&key==="keywords"?t("Used for discovery. Catalog matching uses the rules below.","Эти фразы используются для поиска. Для отбора действуют правила ниже."):hints[key]);hint.id="hint-"+key;
       (basic?inputs:more).append(el("label","",label,field,hint));
     }
     const selectedSources=new Set(p.sources);
@@ -1272,7 +1359,16 @@ function profileEditor(profiles,prefs,reserved=[],enabled){
     draw();
     advanced.append(el("fieldset","",el("legend","",t("Profile sources","Источники профиля")),sourceOptions));
     if(state.setup_complete){editor.append(stats);drawSearches()}
-    editor.append(inputs,advanced,button(t("Remove profile","Убрать профиль"),()=>{
+    editor.append(inputs);
+    if(p.rules?.length){
+      const rules=el("details","box",el("summary","",t("Matching rules","Правила отбора")+" · "+p.rules.length),
+        el("p","hint",t("First matching rule wins. Each line requires one term in metadata or a current README. Edit rules through JSON import.","Срабатывает первое подходящее правило. В каждой строке нужен хотя бы один признак. Проверяются карточка и актуальный README. Правила можно изменить через импорт JSON.")));
+      for(const rule of p.rules)rules.append(el("strong","",rule.label,rule.adapt?t(" · For adaptation"," · Для адаптации"):""),
+        ...rule.all.map(group=>el("p","hint",group.join(" · "))),
+        rule.none?.length?el("p","hint",t("Exclude · ","Исключить · ")+rule.none.join(" · ")):"");
+      editor.append(rules);
+    }
+    editor.append(advanced,button(t("Remove profile","Убрать профиль"),()=>{
       if(!confirm(t("Remove this profile? Changes take effect after saving.","Убрать профиль из списка? Изменения вступят в силу после сохранения.")))return;
       dirty=true;profiles.splice(i,1);edit(Math.max(0,i-1));
     },"danger"));
@@ -1453,6 +1549,7 @@ function queueView(rev){
       stat(t("Estimated time left","Примерно осталось"),running&&d.pending?queueTime(d.eta_seconds):"—"),progress));
     current.replaceChildren(el("div","row",el("h2","","Ollama · "+(d.model||"—")),
       el("span","hint",t("Updated · ","Обновлено · ")+date(d.updated))));
+    current.append(el("p","hint",t("Reviewed includes projects with insufficient evidence. Open a project to see the status of each analysis.","В число проверенных входят проекты с недостаточными данными. Статус каждого разбора указан в карточке.")));
     if(d.embedding)current.append(el("p","hint",t("Embeddings · ","Векторная модель · ")+d.embedding));
     if(d.current)current.append(el("div","flex queue-now",icon("clock"),d.online?t("Reviewing","На проверке"):t("Last active","Последний проект"),
       projectLink(d.current),el("span","hint",t("Started · ","Начало · ")+date(d.current.started))));

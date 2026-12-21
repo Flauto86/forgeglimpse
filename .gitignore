@@ -4,6 +4,8 @@
 !.env.example
 *.log
 /config/local.toml
+/config/path-signals.json
+/config/interests.json
 /output/
 /.playwright-cli/
 *.dump

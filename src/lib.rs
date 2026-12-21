@@ -3,6 +3,7 @@ pub mod config;
 pub mod http;
 pub mod llm;
 pub mod model;
+pub mod readmes;
 pub mod sandbox;
 pub mod scan;
 pub mod scoring;

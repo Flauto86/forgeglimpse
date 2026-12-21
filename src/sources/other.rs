@@ -6,7 +6,7 @@ mod dockerhub;
 mod gitlab;
 mod hn;
 mod huggingface;
-mod npm;
+pub(crate) mod npm;
 mod pypi;
 mod reddit;
 mod rss;
@@ -234,13 +234,13 @@ impl Adapter {
     }
 }
 
-fn valid_part(s: &str) -> bool {
+pub(crate) fn valid_part(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && s.len() <= 215
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
-fn valid_path(s: &str) -> bool {
+pub(crate) fn valid_path(s: &str) -> bool {
     s.len() <= 512 && s.split('/').all(valid_part)
 }
 

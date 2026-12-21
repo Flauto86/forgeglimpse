@@ -16,7 +16,11 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 
-pub(super) fn clean(text: &str, limit: usize) -> String {
+pub(crate) fn sensitive(text: &str) -> bool {
+    SECRET.is_match(text)
+}
+
+pub(crate) fn clean(text: &str, limit: usize) -> String {
     if SECRET.is_match(text) {
         return "[скрыто из-за возможных секретов]".into();
     }
@@ -203,7 +207,13 @@ impl Github {
         Ok(String::from_utf8(content)?)
     }
 
-    pub(super) async fn files(&self, root: &str, sha: &str, data: &mut Value) -> Result<()> {
+    pub(super) async fn files(
+        &self,
+        root: &str,
+        sha: &str,
+        data: &mut Value,
+        documents: &mut Vec<(String, String, String)>,
+    ) -> Result<()> {
         let raw = match self
             .http
             .json(&format!("{root}/git/trees/{sha}?recursive=1"))
@@ -320,6 +330,13 @@ impl Github {
                 Ok(text) => {
                     if inspect(path, &text, data).is_err() {
                         partial(data, "manifest");
+                    }
+                    if matches!(rank(&path.to_lowercase()), Some(0 | 5))
+                        && !text.trim().is_empty()
+                        && !text.contains('\0')
+                        && !sensitive(&text)
+                    {
+                        documents.push((path.to_owned(), id.to_owned(), text));
                     }
                     reviewed.push(json!({"path":path,"sha":id}));
                 }

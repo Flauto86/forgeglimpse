@@ -1,5 +1,6 @@
 pub mod cloud;
 pub mod providers;
+pub(crate) mod quality;
 pub mod siwc;
 pub mod tasks;
 pub mod vault;
@@ -110,6 +111,7 @@ impl<'a> Api<'a> {
                 prompt_ms = ms("prompt_eval_duration"),
                 generation_ms = ms("eval_duration"),
                 tokens = v["eval_count"].as_u64(),
+                done_reason = v["done_reason"].as_str(),
                 "Ollama timings"
             );
         }
@@ -292,6 +294,12 @@ fn evidence(r: &RawProject) -> Value {
                 "language",
                 "license",
                 "stars",
+                "downloads",
+                "download_window",
+                "weekly_downloads",
+                "likes",
+                "pipeline",
+                "pulls",
                 "forks",
                 "contributors",
                 "pushed_at",

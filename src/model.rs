@@ -11,6 +11,9 @@ pub struct RawProject {
     pub evidence: String,
     pub fetched_at: DateTime<Utc>,
     pub data: Value,
+    // Transient files from the detailed collector, never included in snapshots or prompts.
+    #[serde(skip)]
+    pub(crate) documents: Vec<(String, String, String)>,
 }
 impl RawProject {
     pub fn new(source: &str, name: &str, url: &str, evidence: &str) -> Self {
@@ -21,6 +24,7 @@ impl RawProject {
             evidence: evidence.into(),
             fetched_at: Utc::now(),
             data: json!({}),
+            documents: Vec::new(),
         }
     }
 }

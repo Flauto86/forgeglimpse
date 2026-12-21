@@ -1,4 +1,4 @@
-//! The catalog batch deliberately calls llm::analyze directly. Only interactive
+//! The catalog batch deliberately uses the local quality policy. Only interactive
 //! requests, regular scans and the daily digest consult the connected accounts.
 use super::{
     Api, providers, siwc,

@@ -59,7 +59,7 @@ pub(super) async fn collect(a: &Adapter, q: &Query) -> Result<Vec<RawProject>> {
     );
     Ok(results)
 }
-pub(super) fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     if let Some(scoped) = name.strip_prefix('@') {
         return scoped
             .split_once('/')

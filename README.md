@@ -59,6 +59,20 @@ Choose **Add profile** in the wizard or Settings. Only the name and keywords are
 
 Saving a new or edited profile immediately checks the full catalog and queues a search across its enabled sources. Those services receive search terms derived from your profile. Select a profile in Settings to see its match count, last check and estimated next check. **Show projects** opens the filtered results. **Search now** checks this profile again. Results update automatically, including partial results when a source is unavailable.
 
+### README archive and repository structure
+
+Run `docker compose exec -T app /app/forgeglimpse documents` with the server running, or use `./forgeglimpse documents` for a native installation. Use `readmes` for a lighter pass. Run the command again after adding projects. The database queue survives restarts. Open a project to inspect saved versions and paths.
+
+The library keeps earlier excerpts and expands entries cut at 3,500 characters. It uses HTTP validators where available and Git object IDs for supplementary files. Project cards and matching still use short excerpts. Each repository can contribute up to eight extra documents and three relevant source files, with a 512 KiB limit per text. Source files are displayed as text and never executed. The tree response is limited to 8 MiB. Paginated results cover the first page only. A partial inventory cannot establish that a feature is absent.
+
+To customize path hints, create a local `config/path-signals.json` such as `{"storage":["sqlite","disk_io"]}` and restart the server. Local groups replace the defaults. Keep this file private. Paths suggest candidates for review and do not establish profile matches.
+
+Profiles imported as JSON may include a `rules` array. For example, `[{"label":"Database backup","all":[["sqlite","postgres"],["backup"]],"none":["mock"],"adapt":false}]` requires a database term and a backup term. Use `adapt: true` for reusable components. Review the matched terms, source and license in the project view.
+
+### Upgrading from beta.6
+
+Back up PostgreSQL, configuration, the encryption key and worker state. Stop the optional worker, update the server and worker together, and keep the same database and volumes. Migrations run automatically. Use the same queue name and models to resume. The optional `quality-repair catalog` command previews flagged jobs. Applying the plan requires a stopped worker and an explicit `--apply`.
+
 ### Continuous Ollama analysis
 
 To check each new project once, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. Open **AI queue** to pause after the current project, resume, prioritize a project or profile and retry failed jobs. The panel also shows throughput and estimated time remaining. See [queue controls](docs/configuration.md#continuous-local-analysis) and the [local model comparison](docs/ollama-benchmark.md).

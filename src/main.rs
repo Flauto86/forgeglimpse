@@ -36,7 +36,65 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let db = config.connect().await?;
+    if cmd == "documents" {
+        let (readmes, trees) = forgeglimpse::readmes::enqueue_library(&db).await?;
+        tracing::info!(readmes, trees, "document queue ready for the local server");
+        return Ok(());
+    }
+    if cmd == "readmes" {
+        let queued = forgeglimpse::readmes::enqueue(&db).await?;
+        tracing::info!(queued, "README queue ready for the local server");
+        return Ok(());
+    }
     let c = config.effective(&db).await?;
+    if cmd == "quality-repair" {
+        let mut args = std::env::args().skip(2);
+        let name = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("batch name required"))?;
+        let apply = match args.next().as_deref() {
+            None => false,
+            Some("--apply") => true,
+            _ => bail!("expected --apply"),
+        };
+        if args.next().is_some() {
+            bail!("unexpected argument")
+        }
+        return forgeglimpse::batch::repair(&db, &c.llm, &name, apply).await;
+    }
+    if cmd == "rematch" {
+        let mut tx = db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(190110347)")
+            .execute(&mut *tx)
+            .await?;
+        let mut current = config.effective(&db).await?;
+        if let Some(mode) = std::env::args().nth(2) {
+            if mode != "--append" || std::env::args().len() != 3 {
+                bail!("expected rematch --append < profiles.json")
+            }
+            let additions: Vec<forgeglimpse::config::Profile> =
+                serde_json::from_reader(std::io::stdin().lock())?;
+            for p in additions {
+                p.validate()?;
+                if let Some(old) = current.profiles.iter().find(|old| old.id == p.id) {
+                    if serde_json::to_value(old)? != serde_json::to_value(&p)? {
+                        bail!("existing profile differs: {}", p.id)
+                    }
+                    continue;
+                }
+                current.profiles.push(p);
+            }
+            if current.profiles.len() > 100 {
+                bail!("profile limit")
+            }
+            sqlx::query("INSERT INTO settings(key,value) VALUES('profiles',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(sqlx::types::Json(&current.profiles)).execute(&mut *tx).await?;
+        }
+        current.sync_in(&mut tx).await?;
+        forgeglimpse::store::rematch(&mut tx, &current).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     if cmd == "ollama-batch" {
         let name = std::env::args()
             .nth(2)

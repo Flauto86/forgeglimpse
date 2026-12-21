@@ -1,8 +1,10 @@
 //! Local snapshot analysis with an optional continuous queue for newly discovered projects.
 mod control;
+mod repair;
 use crate::{config::Llm, llm, model::RawProject};
 use anyhow::{Context, Result, ensure};
 use control::Event;
+pub use repair::repair;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool, types::Json};
@@ -185,7 +187,7 @@ async fn process(db: &PgPool, c: &Llm, j: &Job, upcoming: Vec<Job>) -> Result<()
         attempt = j.attempts + 1,
         "local analysis"
     );
-    llm::analyze(db, c, j.id, &r)
+    llm::quality::analyze(db, c, j.id, &r, j.attempts)
         .await
         .context("Ollama / chat")?;
     if c.embedding_model.is_empty() {
@@ -312,7 +314,7 @@ async fn run_queue(
             .wait(&mut lock, &key, &mut timer, process(db, &c, &j, upcoming))
             .await?;
         if let Err(e) = &result {
-            tracing::warn!(project=j.id,error=%e,"analysis incomplete");
+            tracing::warn!(project=j.id,error=%format!("{e:#}"),"analysis incomplete");
             streak = streak.saturating_add(1)
         } else {
             streak = 0
@@ -330,9 +332,9 @@ async fn run_queue(
                 &key,
                 Event::Finished {
                     failure: result.as_ref().err().map(|e| match e.to_string().as_str() {
-                        "Ollama / chat" => "Ollama / chat",
-                        "Ollama / embed" => "Ollama / embed",
-                        _ => "PostgreSQL / snapshot",
+                        "Ollama / chat" => format!("{e:#}").chars().take(256).collect(),
+                        "Ollama / embed" => "Ollama / embed".to_string(),
+                        _ => "PostgreSQL / snapshot".to_string(),
                     }),
                     seconds: seconds + delay as f64,
                 },
@@ -403,12 +405,13 @@ mod tests {
             .bind(scan)
             .fetch_one(db)
             .await?;
-        let r = RawProject::new(
+        let mut r = RawProject::new(
             "github",
             name,
             &format!("https://github.com/test/{name}"),
             "test",
         );
+        r.data = json!({"description":"Local audio editor for testing."});
         let (id, _, _) = crate::store::record(db, &cfg, run, &[r], &[]).await?;
         Ok((id, run))
     }
@@ -510,7 +513,7 @@ mod tests {
             &mut conn,
             key,
             Event::Finished {
-                failure: Some("Ollama / chat"),
+                failure: Some("Ollama / chat".into()),
                 seconds: 5.0,
             },
         )
@@ -520,6 +523,89 @@ mod tests {
             .await?;
         assert_eq!(samples, [-5.0, 2.0]);
         assert_eq!(q.known(), [a, b, f, d]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn selective_repair_keeps_original_snapshot_and_good_half(db: PgPool) -> Result<()> {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let mut c = crate::config::Config::load()?.llm;
+        c.model = "local".into();
+        c.models.clear();
+        c.embedding_model.clear();
+        c.base_url = server.uri();
+        let (a, original) = add(&db, "flagged", "one").await?;
+        let (b, _) = add(&db, "unaffected", "two").await?;
+        let key = "ollama-batch/catalog";
+        let mut conn = db.acquire().await?;
+        let mut q = load(&mut conn, key, &c, false).await?;
+        for id in [a, b] {
+            for task in ["utility", "commercial"] {
+                let check = if id == a && task == "commercial" {
+                    "Проверка данных"
+                } else {
+                    "Сравнить время обработки файла."
+                };
+                let result = json!({"checks":check,"inference":"Звуковой редактор.","hypothesis":"Для музыкантов.","unknown":"Поддержка WAV."});
+                sqlx::query("INSERT INTO project_analyses(project_id,task,provider,model,version,input,result,fingerprint)
+                    SELECT id,$2,'ollama','local@123','analysis/1',jsonb_build_object('observations',current_data),$3,'old' FROM projects WHERE id=$1")
+                    .bind(id).bind(task).bind(result).execute(&db).await?;
+            }
+            q.finish(true);
+        }
+        q.save(&mut conn, key).await?;
+        add(&db, "flagged", "newer").await?;
+        repair(&db, &c, "catalog", false).await?;
+        assert_eq!(load(&mut conn, key, &c, false).await?.done, 2);
+        for _ in 0..2 {
+            repair(&db, &c, "catalog", true).await?;
+        }
+        let q = load(&mut conn, key, &c, false).await?;
+        assert_eq!(q.completed, [b]);
+        assert_eq!(q.pending.len(), 1);
+        assert_eq!((q.pending[0].id, q.pending[0].run), (a, original));
+        Mock::given(path("/api/tags"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"models":[{"name":"local","digest":"123"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"done_reason":"length","message":{"content":"{"}})),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let value = json!({"unknown":"Есть ли поддержка WAV?","hypothesis":"Музыканты могут заказать настройку."});
+        Mock::given(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"message":{"content":value.to_string()}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            process(&db, &c, &q.pending[0], vec![]).await?;
+        }
+        let added = sqlx::query_as::<_, (i64, String)>(
+            "SELECT project_id,task FROM project_analyses WHERE fingerprint<>'old'",
+        )
+        .fetch_all(&db)
+        .await?;
+        assert_eq!(added, [(a, "commercial".into())]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM project_analyses")
+                .fetch_one(&db)
+                .await?,
+            5
+        );
         Ok(())
     }
 
@@ -535,7 +621,7 @@ mod tests {
         c.enabled = true;
         Mock::given(path("/api/tags")).respond_with(ResponseTemplate::new(200).set_body_json(
             json!({"models":[{"name":"local","digest":"123"},{"name":"vectors","digest":"456"}]}))).mount(&server).await;
-        let value = json!({"inference":"a","unknown":"b","hypothesis":"c","checks":"d"});
+        let value = json!({"unknown":"Неизвестны поддерживаемые форматы.","hypothesis":"Музыканты могли бы заказать настройку аудиоредактора."});
         Mock::given(path("/api/chat"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -609,7 +695,7 @@ mod tests {
         c.embedding_model.clear();
         c.models.clear();
         c.base_url = server.uri();
-        let value = json!({"inference":"a","unknown":"b","hypothesis":"c","checks":"d"});
+        let value = json!({"unknown":"Неизвестны поддерживаемые форматы.","hypothesis":"Музыканты могли бы заказать настройку аудиоредактора."});
         Mock::given(path("/api/tags"))
             .respond_with(
                 ResponseTemplate::new(200)
