@@ -162,7 +162,7 @@ async fn older_profile_results_remain_visible(db: PgPool) -> anyhow::Result<()> 
         .error_for_status()?
         .json::<Value>()
         .await?;
-    assert_eq!(s["projects"].as_array().unwrap().len(), 3000);
+    assert_eq!(s["projects"].as_array().unwrap().len(), 3001);
     assert_eq!(s["profile_search"][id]["count"], 1);
     let full = reqwest::get(format!("{url}?profile={id}"))
         .await?

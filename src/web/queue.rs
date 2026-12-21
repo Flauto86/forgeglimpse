@@ -13,11 +13,11 @@ pub(super) fn router() -> Router<App> {
 }
 
 #[derive(Default, sqlx::FromRow)]
-struct Control {
-    name: String,
-    online: bool,
-    paused: bool,
-    current_id: Option<i64>,
+pub(super) struct Control {
+    pub(super) name: String,
+    pub(super) online: bool,
+    pub(super) paused: bool,
+    pub(super) current_id: Option<i64>,
     current_started: Option<DateTime<Utc>>,
     last_error: Option<String>,
     durations: Vec<f64>,
@@ -26,7 +26,7 @@ struct Control {
 }
 
 // A stale row must never authorize commands, even during a quick worker restart.
-async fn control(db: &mut PgConnection, lock: bool) -> Result<Control> {
+pub(super) async fn control(db: &mut PgConnection, lock: bool) -> Result<Control> {
     let suffix = if lock { " FOR UPDATE" } else { "" };
     let sql = format!(
         "SELECT name,paused,current_id,current_started,last_error,durations,priority,retry,

@@ -59,6 +59,14 @@ Choose **Add profile** in the wizard or Settings. Only the name and keywords are
 
 Saving a new or edited profile immediately checks the full catalog and queues a search across its enabled sources. Those services receive search terms derived from your profile. Select a profile in Settings to see its match count, last check and estimated next check. **Show projects** opens the filtered results. **Search now** checks this profile again. Results update automatically, including partial results when a source is unavailable.
 
+### Search the full catalog
+
+**Projects** searches every saved project before pagination. Try `audio rust`. Each word can match a different field, including the owner or URL, description, topics, dependencies, license, language, profile, release notes, archived documents, README or saved AI analysis. Matching fields appear in the results. Filters, sorting and comparisons work across pages.
+
+### GitHub growth
+
+Open **Growth** for 7- and 30-day rankings by stars gained, percentage growth, commits and new pull requests. One shared selection of up to 50 unique repositories (optionally 100) shows each reason for inclusion. The continuous Ollama worker checks waiting picks after manual priorities, then automatically continues with the rest of the catalog. Completed projects stay completed. [How measurements work](docs/configuration.md#github-growth).
+
 ### README archive and repository structure
 
 Run `docker compose exec -T app /app/forgeglimpse documents` with the server running, or use `./forgeglimpse documents` for a native installation. Use `readmes` for a lighter pass. Run the command again after adding projects. The database queue survives restarts. Open a project to inspect saved versions and paths.
@@ -69,7 +77,9 @@ To customize path hints, create a local `config/path-signals.json` such as `{"st
 
 Profiles imported as JSON may include a `rules` array. For example, `[{"label":"Database backup","all":[["sqlite","postgres"],["backup"]],"none":["mock"],"adapt":false}]` requires a database term and a backup term. Use `adapt: true` for reusable components. Review the matched terms, source and license in the project view.
 
-### Upgrading from beta.6
+### Upgrading to beta.8
+
+The first start builds local search tables for existing projects and documents. Allow extra disk space and startup time.
 
 Back up PostgreSQL, configuration, the encryption key and worker state. Stop the optional worker, update the server and worker together, and keep the same database and volumes. Migrations run automatically. Use the same queue name and models to resume. The optional `quality-repair catalog` command previews flagged jobs. Applying the plan requires a stopped worker and an explicit `--apply`.
 

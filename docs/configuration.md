@@ -107,6 +107,18 @@ Throughput counts successful projects over the last 20 attempts, including time 
 
 Use `docker compose stop ollama-batch` to stop the process. Start it again with `docker compose up -d ollama-batch`. The native `--retry-failed` flag can be combined with `--follow`. A saved pause remains in effect until you resume it.
 
+## Catalog search
+
+`GET /api/catalog?q=audio%20rust&page=0&page_size=25` searches the full local catalog, with zero-based pages up to 100 rows each. Matching is case-insensitive and literal. All distinct whitespace-separated terms (up to 16, 256 characters total) must occur in the same project, possibly in separate fields or archived documents. PostgreSQL refreshes search text in the same transaction as inserts, edits and deletions. Profile titles are looked up live. The web app uses `/api/state?compact=true` for navigation and requests individual pages. The previous full state endpoint can now return large responses.
+
+## GitHub growth
+
+Open **Growth** or read `GET /api/growth`. For each of 7 and 30 days, the app ranks positive absolute and percentage star gains, commits on the default branch and newly created PRs of all states. The last observation must be at most seven days old. For stars, the nearest baseline can be up to 15 minutes newer or 1 day (weekly) or 3 days (monthly) older than the target. A zero baseline excludes percentage growth. Each row shows actual dates.
+
+Detailed GitHub checks rotate according to `scanner.detail_limit`. They may request two filtered commit counts and up to three pages of 100 pull requests. Incomplete windows and missing measurements stay unranked. The lists cover the observed catalog, not all of GitHub.
+
+Save **Top 50** (default) or **Top 100** for the shared limit. The worker takes one position per list in turn and keeps all reasons for each unique pick. It finishes the current job, honors pause and manual priorities, then checks unprocessed picks before the remaining queue. The existing retry policy applies. Changing the limit does not resubmit completed work.
+
 ## Ranking
 
 Each snapshot has a score from 0 to 100. Novelty, growth and project health each contribute up to 15 points. Activity, documentation, utility, profile relevance and commercial signals each contribute up to 10. Community adds up to 5. Penalties can lower the result. The model does not assign this numeric score. See [scoring code](../src/scoring.rs) and [architecture](../ARCHITECTURE.md).

@@ -1,4 +1,5 @@
 //! Collect public repositories only. Optional endpoint failures leave holes, never invented zeroes.
+mod activity;
 mod files;
 pub(crate) use files::{clean, sensitive};
 mod packages;
@@ -239,11 +240,16 @@ impl Github {
                 "pulls?state=closed&sort=updated&direction=desc&per_page=50",
             ),
         ] {
-            let Ok(Value::Array(rows)) = self.http.json(&format!("{root}/{path}")).await else {
+            let Ok((Value::Array(rows), headers)) =
+                self.http.json_headers(&format!("{root}/{path}")).await
+            else {
                 partial(data, key);
                 continue;
             };
             sample(data, key, &rows, p.fetched_at);
+            if key == "active_contributors" && !headers.contains_key(LINK) {
+                activity::complete_history(data, &rows, p.fetched_at);
+            }
         }
         if let Some(sha) = data["head_sha"]
             .as_str()
@@ -278,6 +284,7 @@ impl Github {
         } else {
             partial(data, "head_sha");
         }
+        activity::collect(&self.http, root, data, p.fetched_at).await;
         Ok(p)
     }
 }

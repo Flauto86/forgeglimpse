@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+mod catalog;
 mod connections;
+mod growth;
 mod login;
 mod queue;
 
@@ -99,7 +101,11 @@ pub fn router(db: PgPool, c: Config) -> Router {
                         header::CONTENT_TYPE,
                         "application/javascript; charset=utf-8",
                     )],
-                    include_str!("../web/app.js"),
+                    concat!(
+                        include_str!("../web/app.js"),
+                        "\n",
+                        include_str!("../web/growth.js")
+                    ),
                 )
             }),
         )
@@ -115,6 +121,8 @@ pub fn router(db: PgPool, c: Config) -> Router {
         .route("/api/project/{id}", get(project))
         .route("/api/project/{id}/documents/{doc}", get(document))
         .route("/api/settings", post(settings))
+        .merge(catalog::router())
+        .merge(growth::router())
         .merge(connections::router())
         .merge(queue::router())
         .route("/api/watch", post(watch))
@@ -264,7 +272,8 @@ async fn search_now(State(a): State<App>, Path(id): Path<String>) -> Output {
 }
 #[derive(Deserialize)]
 struct CatalogFilter {
-    profile: Option<String>,
+    #[serde(default)]
+    compact: bool,
 }
 async fn state(
     State(a): State<App>,
@@ -273,12 +282,13 @@ async fn state(
     let db = &a.db;
     let c = a.c.effective(db).await?;
     let (total,today):(i64,i64)=sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE (first_seen AT TIME ZONE 'Europe/Moscow')::date = (now() AT TIME ZONE 'Europe/Moscow')::date) FROM projects").fetch_one(db).await?;
-    let projects=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',p.id,'name',p.name,'url',p.url,'first_seen',p.first_seen,'last_seen',p.last_seen,'score',p.score-'reasons'-'checks'-'unknowns'-'evidence'-'nearest','matches',p.matches,'source',current_data->'source','data',(current_data->'data')-ARRAY['readme','embedding','dependencies','structure','files_reviewed','changelog','release_notes'],'watched',w.canonical IS NOT NULL)
- FROM projects p LEFT JOIN watchlist w USING(canonical)
- WHERE p.id IN (SELECT id FROM projects LEFT JOIN watchlist USING(canonical)
- ORDER BY watchlist.canonical IS NOT NULL DESC,last_seen DESC,id DESC LIMIT 3000)
- OR ($1::text IS NOT NULL AND p.matches @> ARRAY[$1::text])
- ORDER BY w.canonical IS NOT NULL DESC,p.last_seen DESC,p.id DESC").bind(filter.profile).fetch_all(db).await?;
+    // Native clients retain the complete response. The browser pages through
+    // /api/catalog and requests only filter choices here.
+    let (projects, facets) = if filter.compact {
+        (Vec::new(), catalog::facets(db).await?)
+    } else {
+        (catalog::summaries(db, None).await?, Value::Null)
+    };
     let status =
         sqlx::query_scalar::<_, Value>("SELECT to_jsonb(s) FROM source_status s ORDER BY source")
             .fetch_all(db)
@@ -298,7 +308,7 @@ async fn state(
     .fetch_one(db)
     .await?;
     Ok(Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"profile_search":scan::profiles::overview(db,&c).await?,"projects":projects,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"setup_complete":c.setup_complete,"preferences":c.preferences(),"telegram_ready":c.telegram_ready(),"profile_search":scan::profiles::overview(db,&c).await?,"projects":projects,"facets":facets,"total":total,"today":today,"profiles":c.profiles,"sources":c.scanner.sources,"available":SOURCES,"status":status,"clusters":clusters,"runs":runs,"overridden":overridden,"watchlist":watchlist}),
     ))
 }
 async fn document(State(a): State<App>, Path((id, doc)): Path<(i64, i64)>) -> Output {

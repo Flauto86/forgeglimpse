@@ -37,11 +37,12 @@ main.firstElementChild.textContent=t("Loading projects…","Загружаем �
 document.querySelector("footer span").textContent="ForgeGlimpse · "+t("Moscow time · A dash means no data yet","Время московское · Прочерк означает, что данных пока нет");
 document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · AGPL-3.0";
 const tabs = {
-  projects: t("Projects","Проекты"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
+  projects: t("Projects","Проекты"), growth: t("Growth","Рост"), watch: t("Watchlist","Наблюдение"), compare: t("Compare","Сравнение"),
   clusters: t("Clusters","Кластеры"), queue: t("AI queue","Очередь ИИ"), settings: t("Settings","Настройки")
 };
 const paths = {
   projects:"M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  growth:"M3 18l6-7 4 4 8-10M14 5h7v7",
   watch:"M6 3h12v18l-6-4-6 4z",
   queue:"M3 5h2m4 0h12M3 12h2m4 0h5M3 19h2m4 0h5m3-7 5 4-5 4z",
   compare:"M8 4H3v16h5M16 4h5v16h-5M12 2v20",
@@ -81,7 +82,9 @@ function licenseHint(value){
 const unique = arr => [...new Set(arr.filter(Boolean))].sort((a,b)=>a.localeCompare(b,locale));
 const selected = new Set();
 const filters = {};
-let state, byId, page=0, revision=0, noticeTimer, firstScanTimer, busy=false;
+let state, page=0, revision=0, noticeTimer, firstScanTimer, busy=false;
+let catalogTimer,catalogRequest;
+const byId=new Map();
 const pageSize=25;
 const route = () => location.hash.slice(1).split("/")[0] || "projects";
 
@@ -154,9 +157,10 @@ function show(message,error=false) {
   notice.textContent=message;notice.hidden=false;
   clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>notice.hidden=true,error?8000:3200);
 }
-async function api(path,body,token="") {
+async function api(path,body,token="",signal) {
   const longRequest=path==="ai/connect"||path==="ai/refresh";
   const options={signal:AbortSignal.timeout(path==="profile-draft"?16*60*1000:longRequest?120000:30000)};
+  if(signal&&AbortSignal.any) options.signal=AbortSignal.any([options.signal,signal]);
   if(body!==undefined) Object.assign(options,{method:"POST",headers:{"Content-Type":"application/json","X-ForgeGlimpse":"1"},body:body===null?undefined:JSON.stringify(body)});
   if(token){options.headers.Authorization="Bearer "+token;options.redirect="error"}
   const r=await fetch("/api/"+path,options);
@@ -170,14 +174,7 @@ async function api(path,body,token="") {
 function failure(e) {
   main.replaceChildren(el("div","empty",el("p","bad",t("Could not load data. ","Не удалось получить данные. ")+e.message),button(t("Try again","Повторить"),()=>reload())));
 }
-function indexProjects(){
-  byId=new Map(state.projects.map(p=>[p.id,p]));
-  for(const id of selected) if(!byId.has(id))selected.delete(id);
-}
-function catalogPath(){
-  const id=/^#projects\/([A-Za-z0-9_-]+)$/.exec(location.hash)?.[1];
-  return id?"state?profile="+id:"state";
-}
+const catalogPath=()=>"state?compact=true";
 async function reload(expectedRevision) {
   refreshButton.disabled=true;
   try{
@@ -185,7 +182,6 @@ async function reload(expectedRevision) {
     if(expectedRevision!==undefined&&revision!==expectedRevision)return;
     state=next;
     document.querySelector("footer a").textContent=t("Source code","Исходный код")+" · v"+state.version+" · AGPL-3.0";
-    indexProjects();
     await render();
   }catch(e){if(expectedRevision===undefined||revision===expectedRevision)failure(e)}
   finally{refreshButton.disabled=false}
@@ -243,11 +239,21 @@ function projectRow(p) {
   const d=p.data,growth=p.score.metrics.growth_7d;
   const check=checkbox(selected.has(p.id),t("Compare ","Сравнить ")+p.name,(on,x)=>{
     if(on&&selected.size>=4){x.checked=false;show(t("You can compare up to four projects","Можно сравнить до четырёх проектов"));return}
-    if(on)selected.add(p.id);else selected.delete(p.id);
+    if(on){selected.add(p.id);byId.set(p.id,p)}else{selected.delete(p.id);byId.delete(p.id)}
     updateNav();
     document.querySelector("#comparison").replaceChildren(compareLink());
   });
   const about=el("td","",projectLink(p),el("div","desc",d.description),el("div","meta",el("span","source",srcName(p.source)),d.license?"· "+d.license:null,"· "+date(p.first_seen)));
+  if(p.search_hits?.length){
+    const labels={
+      name:t("name","название"),url:"URL",description:t("description","описание"),
+      topics:t("topics","темы"),language:t("language","язык"),license:t("license","лицензия"),
+      source:t("source","источник"),profile:t("profile","профиль"),readme:"README",
+      dependencies:t("dependencies","зависимости"),release:t("release","релиз"),
+      document:t("saved document","документ"),analysis:t("AI analysis","анализ ИИ")
+    };
+    about.append(el("div","hint",t("Found in · ","Совпадение · ")+p.search_hits.map(x=>labels[x]||x).join(", ")));
+  }
   const profile=filters[route()]?.profile;
   const reason=p.score.profile_matches?.[profile];
   if(reason)about.append(el("div","hint",matchNote(reason)),el("div","hint",t("Commercial use · ","Коммерческое использование · ")+licenseHint(d.license)));
@@ -271,13 +277,13 @@ function list(watched) {
   let header=overview();
   main.append(header);
   const run=state.runs[0];
-  let base=state.projects.filter(p=>!watched||p.watched);
+  const rev=revision;
   const profileId=!watched&&/^#projects\/([A-Za-z0-9_-]+)$/.exec(location.hash)?.[1];
   if(profileId&&!state.profiles.some(p=>p.id===profileId)){
     main.append(empty(el("p","gap",t("Profile not found.","Профиль не найден.")),link("#projects",t("All projects","Все проекты"),"btn")));
     return;
   }
-  if(!watched&&!profileId&&!base.length&&(!run||run.status==="running")){
+  if(!watched&&!profileId&&!state.total&&(!run||run.status==="running")){
     const current=revision;
     main.append(empty(
       el("h2","",run?t("Scanning sources","Идёт проверка источников"):t("Waiting for the first scan","Ожидаем первое сканирование")),
@@ -287,8 +293,7 @@ function list(watched) {
     return;
   }
   if(watched){
-    const known=new Set(base.map(p=>p.url.toLowerCase().replace(/\/$/,"")));
-    const pending=state.watchlist.filter(url=>!known.has(url.toLowerCase().replace(/\/$/,"")));
+    const pending=state.facets.pending;
     if(pending.length)main.append(panel(t("Watching · waiting for first scan","В списке без снимка"),pending.map(url=>el("p","",link(url,url)))));
   }
   const k=watched?"watch":"projects";
@@ -298,15 +303,14 @@ function list(watched) {
   function setProfilePath(id){
     if(!watched)history.replaceState(null,"",id?"#projects/"+id:"#projects");
   }
-  const reset=()=>{filters[k]=null;page=0;setProfilePath("");if(!watched&&state.total>3000)reload(revision);else render()};
-  const search=input("search",f.q);search.placeholder=t("Name or description","Название или описание");
-  search.oninput=()=>{f.q=search.value;page=0;refresh()};
+  const reset=()=>{filters[k]=null;page=0;setProfilePath("");render()};
+  const search=input("search",f.q);search.maxLength=256;search.placeholder=t("All project data","По всей базе");
+  search.oninput=()=>{f.q=search.value;page=0;refresh(300)};
   controls.append(el("label","searchbox",t("Search","Поиск"),el("span","search",icon("search"),search)));
   function choose(key,label,options,all) {
     const s=select(all?[["",all],...options]:options,f[key]??"");f[key]=s.value;
     s.onchange=()=>{f[key]=s.value;if(key==="profile"){
       f.matchKind="";setProfilePath(s.value);
-      if(!watched&&state.total>3000){page=0;reload(revision);return}
       page=0;render();return;
     }page=0;refresh()};
     return el("label","",label,s);
@@ -315,10 +319,10 @@ function list(watched) {
   const threshold=input("number",f.min);threshold.min=0;threshold.max=100;threshold.placeholder="0";
   threshold.oninput=()=>{f.min=threshold.value;page=0;refresh()};
   controls.append(
-    choose("source",t("Source","Источник"),unique(base.flatMap(p=>[p.source,...p.data.sources||[]])).map(s=>[s,srcName(s)]),t("All sources","Все источники")),
-    choose("language",t("Language","Язык"),choices(base.map(p=>p.data.language)),t("All languages","Все языки")),
+    choose("source",t("Source","Источник"),unique(state.facets.sources).map(s=>[s,srcName(s)]),t("All sources","Все источники")),
+    choose("language",t("Language","Язык"),choices(state.facets.languages),t("All languages","Все языки")),
     choose("profile",t("Profile","Профиль"),state.profiles.map(p=>[p.id,p.title]),t("All profiles","Все профили")),
-    choose("category",t("Category","Категория"),unique(base.map(p=>p.score.category)).map(c=>[c,categoryName(c)]),t("All categories","Все категории")),
+    choose("category",t("Category","Категория"),unique(state.facets.categories).map(c=>[c,categoryName(c)]),t("All categories","Все категории")),
     el("label","threshold",t("Min score","Оценка от"),threshold),button(t("Reset","Сбросить"),reset,"flat")
   );
   const hasRules=state.profiles.find(x=>x.id===f.profile)?.rules?.length;
@@ -331,55 +335,83 @@ function list(watched) {
     const info=state.profile_search?.[f.profile];
     progress.hidden=!info;
     if(info)progress.replaceChildren(profileName(f.profile),searchBadge(info),
-      !watched&&state.total>state.projects.length?t("Total in catalog · ","Всего в каталоге · ")+num(info.count):"",searchHint(info));
+      !watched?t("Total in catalog · ","Всего в каталоге · ")+num(info.count):"",searchHint(info));
   }
   const comparison=el("div","",compareLink());comparison.id="comparison";
   const count=el("strong");
   bar.append(el("div","flex",count,comparison),choose("sort",t("Sort by","Сортировка"),[
     ["new",t("Newest first","Сначала новые")],["score",t("Score","По оценке")],["growth",t("7-day growth","По росту за 7 дней")],["novelty",t("Novelty","По новизне")],["commercial",t("Commercial potential","По потенциалу")],["stars",t("Stars","По звёздам")]
   ]));
-  function refresh(){
+  let request=0;
+  function refresh(delay=0){
     drawProgress();
-    const q=f.q?.trim().toLowerCase();
-    const filtered=base.filter(p=>
-      (!q||[p.name,p.data.description,...p.data.topics||[]].join(" ").toLowerCase().includes(q))&&
-      (!f.source||p.source===f.source||p.data.sources?.includes(f.source))&&
-      (!f.language||p.data.language===f.language)&&(!f.profile||p.matches.includes(f.profile))&&
-      (!f.matchKind||p.score.profile_matches?.[f.profile]?.adapt===(f.matchKind==="adapt"))&&
-      (!f.category||p.score.category===f.category)&&p.score.total>=Number(f.min||0)
-    );
-    function value(p){
-      const s=p.score;
-      const values={new:Date.parse(p.first_seen),score:s.total,growth:s.metrics.growth_7d,novelty:s.points.novelty,commercial:s.points.commercial,stars:p.data.stars};
-      return values[f.sort]??-Infinity;
+    const id=++request;
+    const stale=()=>rev!==revision||request!==id;
+    clearTimeout(catalogTimer);
+    catalogRequest?.abort();
+    count.textContent=t("Searching…","Идёт поиск…");
+    results.setAttribute("aria-busy","true");
+    results.replaceChildren();
+    const params=new URLSearchParams({page,page_size:pageSize,watched,sort:f.sort,
+      q:f.q?.trim()||"",source:f.source,profile:f.profile,language:f.language,
+      category:f.category,min:Math.min(100,Math.max(0,Number(f.min)||0)),match_kind:f.matchKind});
+    if(params.get("q").split(/\s+/).length>16){
+      count.textContent=t("Use up to 16 search words","Введите до 16 слов");
+      results.removeAttribute("aria-busy");return;
     }
-    filtered.sort((a,b)=>value(b)-value(a)||b.score.total-a.score.total||b.id-a.id);
-    count.textContent=t("Results · ","Найдено ")+num(filtered.length)+(state.total>state.projects.length&&!watched&&!f.profile?t(" among "," среди ")+num(state.projects.length)+t(" recent and watched projects"," последних и отслеживаемых"):"");
-    const pages=Math.ceil(filtered.length/pageSize);
-    page=Math.max(0,Math.min(page,pages-1));
-    if(!filtered.length){
-      const searching=f.profile&&searchPending(state.profile_search?.[f.profile]);
-      const message=searching?t("Searching. Results will appear automatically.","Идёт поиск. Результаты появятся автоматически."):
-        base.length?t("No matches","Нет совпадений"):watched?t("Use the bookmark icon to watch a project.","Добавьте проект в наблюдение с помощью значка закладки."):t("No results yet. Check your sources in Settings.","Результатов ещё нет. Проверьте состояние источников в настройках.");
-      results.replaceChildren(empty(message,base.length?el("div","",button(t("Clear filters","Сбросить фильтры"),reset)):null));return;
-    }
-    results.replaceChildren(table(["",t("Project","Проект"),t("Language","Язык"),t("Stars","Звёзды"),t("7-day growth","Рост за 7 дней"),t("Category","Категория"),t("Score","Оценка"),""],filtered.slice(page*pageSize,(page+1)*pageSize).map(projectRow),"list"));
-    if(pages>1){
-      const move=n=>{page+=n;refresh();controls.scrollIntoView()};
-      const prev=button(t("Back","Назад"),()=>move(-1)),next=button(t("Next","Далее"),()=>move(1));
-      prev.disabled=page===0;next.disabled=page===pages-1;
-      results.append(el("div","row bar",el("span","hint",t("Page ","Страница ")+(page+1)+t(" of "," из ")+pages),el("div","flex",prev,next)));
-    }
+    catalogTimer=setTimeout(async()=>{
+      if(stale())return;
+      const controller=new AbortController();
+      catalogRequest=controller;
+      try{
+        const data=await api("catalog?"+params,undefined,"",controller.signal);
+        if(stale())return;
+        page=data.page;
+        const pages=Math.ceil(data.total/data.page_size);
+        count.textContent=t("Results · ","Найдено ")+num(data.total);
+        if(!data.total){
+          const searching=f.profile&&searchPending(state.profile_search?.[f.profile]);
+          const message=searching?t("Searching. Results will appear automatically.","Идёт поиск. Результаты появятся автоматически."):
+            watched&&!state.watchlist.length?t("Use the bookmark icon to watch a project.","Добавьте проект в наблюдение с помощью значка закладки."):
+            !state.total?t("No results yet. Check your sources in Settings.","Результатов ещё нет. Проверьте состояние источников в настройках."):
+            t("No matches","Нет совпадений");
+          results.replaceChildren(empty(message,state.total?el("div","",button(t("Clear filters","Сбросить фильтры"),reset)):null));return;
+        }
+        for(const p of data.projects)if(selected.has(p.id))byId.set(p.id,p);
+        results.replaceChildren(table(["",t("Project","Проект"),t("Language","Язык"),t("Stars","Звёзды"),t("7-day growth","Рост за 7 дней"),t("Category","Категория"),t("Score","Оценка"),""],data.projects.map(projectRow),"list"));
+        if(pages>1){
+          const move=n=>{page=Math.max(0,Math.min(pages-1,n));refresh();controls.scrollIntoView({block:"nearest"})};
+          const prev=button(t("Back","Назад"),()=>move(page-1)),next=button(t("Next","Далее"),()=>move(page+1));
+          prev.disabled=page===0;next.disabled=page===pages-1;
+          const jump=input("number",page+1);
+          jump.className="catalog-page";jump.min=1;jump.max=pages;
+          jump.setAttribute("aria-label",t("Page","Страница"));
+          jump.onkeydown=e=>{
+            if(e.key==="Enter"&&jump.value&&jump.reportValidity())move(Number(jump.value)-1);
+          };
+          results.append(el("div","row bar",el("div","flex",t("Page","Страница"),jump,t("of ","из ")+num(pages),
+            button(t("Go","Перейти"),()=>{if(jump.value&&jump.reportValidity())move(Number(jump.value)-1)},"flat")),el("div","flex",prev,next)));
+        }
+      }catch(e){
+        if(stale()||controller.signal.aborted)return;
+        count.textContent=t("Search failed","Ошибка поиска");
+        results.replaceChildren(empty(el("p","bad",e.message),button(t("Try again","Повторить"),()=>refresh())));
+      }finally{if(!stale())results.removeAttribute("aria-busy")}
+    },delay);
   }
-  refresh();main.append(el("section","panel",controls,progress,bar,results));
+  count.setAttribute("role","status");
+  const hint=el("p","hint catalog-hint",t(
+    "Search across the full catalog, including descriptions, topics, profiles, licenses, saved documents and AI notes. All words must match.",
+    "Поиск по всей базе, включая описания, темы, профили, лицензии, сохранённые документы и выводы ИИ. Учитываются все слова."));
+  hint.id="catalog-hint";search.setAttribute("aria-describedby",hint.id);
+  refresh();main.append(el("section","panel",controls,hint,progress,bar,results));
   observeSearches(changed=>{
     if(!changed){
-      if(f.profile&&!results.querySelector("table"))refresh();else drawProgress();
+      if(f.profile&&searchPending(state.profile_search?.[f.profile])&&!results.hasAttribute("aria-busy")&&!results.querySelector("table"))refresh();else drawProgress();
       return;
     }
     const next=overview();
     header.replaceWith(next);header=next;
-    base=state.projects.filter(p=>!watched||p.watched);
     refresh();
   });
 }
@@ -396,12 +428,18 @@ function compare(){
   for(const [key,[label,max]] of Object.entries(metrics))add(label,p=>num(p.score.points[key])+" / "+max);
   add(t("Risks","Риски"),p=>bullets(p.score.risks));add(t("Novelty assessment","Вывод о новизне"),p=>p.score.novelty);
   add(t("Utility","Польза"),p=>p.score.utility);add(t("Commercial assessment","Коммерция"),p=>p.score.commercial);
-  main.append(el("section","panel",table([t("Metric","Показатель"),...items.map(p=>el("div","",projectLink(p),button(t("Remove","Убрать"),()=>{selected.delete(p.id);render()})))],rows,"compare")));
+  main.append(el("section","panel",table([t("Metric","Показатель"),...items.map(p=>el("div","",projectLink(p),button(t("Remove","Убрать"),()=>{selected.delete(p.id);byId.delete(p.id);render()})))],rows,"compare")));
 }
-function clusters(){
+async function clusters(rev){
   main.append(title(tabs.clusters,el("span","hint",t("Projects grouped by shared topics","Группы проектов с общей темой"))));
+  const waiting=el("p","hint",t("Loading clusters…","Загружаем кластеры…"));
+  main.append(waiting);
+  const members=await api("cluster-members");
+  if(rev!==revision)return;
+  waiting.remove();
+  const membersById=new Map(members.map(p=>[p.id,p]));
   const cards=[...state.clusters].sort((a,b)=>Date.parse(b.first_seen)-Date.parse(a.first_seen)||b.projects.length-a.projects.length).map(c=>{
-    const items=c.projects.map(id=>byId.get(id)).filter(Boolean).sort((a,b)=>b.score.total-a.score.total);
+    const items=c.projects.map(id=>membersById.get(id)).filter(Boolean).sort((a,b)=>b.total-a.total);
     const links=items.map(p=>projectLink(p));
     return el("section","cluster panel pad",el("div","row",el("h2","",c.topic),badge(num(c.projects.length),"good")),
       el("div","hint",t("First seen ","Впервые ")+date(c.first_seen)+" · "+(c.previous_count?t("Change ","Изменение ")+delta(c.projects.length-c.previous_count):t("First observation","Первая выборка"))),
@@ -1205,10 +1243,9 @@ function observeSearches(draw){
         });
         const updated=changed||Object.entries(info).some(([id,v])=>v.status!==state.profile_search?.[id]?.status||v.next_scan!==state.profile_search?.[id]?.next_scan);
         if(changed){
-          const {projects,profile_search,status,runs,total,today,watchlist}=await api(catalogPath());
+          const {facets,profile_search,status,runs,total,today,watchlist}=await api(catalogPath());
           if(stale())return;
-          Object.assign(state,{projects,profile_search,status,runs,total,today,watchlist});
-          indexProjects();
+          Object.assign(state,{facets,profile_search,status,runs,total,today,watchlist});
         }else state.profile_search=info;
         if(updated)draw(changed);
         offline=false;
@@ -1618,6 +1655,8 @@ async function render(){
   if(!state)return;
   clearTimeout(queueTimer);
   refreshQueue=null;
+  clearTimeout(catalogTimer);
+  catalogRequest?.abort();
   clearTimeout(firstScanTimer);
   clearTimeout(searchTimer);
   const rev=++revision;
@@ -1635,7 +1674,8 @@ async function render(){
     previousTab=Object.hasOwn(tabs,tab)?tab:"projects";
     switch(tab){
       case "watch":list(true);break;
-      case "clusters":clusters();break;
+      case "growth":await growthView(rev);break;
+      case "clusters":await clusters(rev);break;
       case "queue":queueView(rev);break;
       case "compare":compare();break;
       case "settings":settings();break;
@@ -1649,16 +1689,16 @@ refreshButton.onclick=()=>{
   if(refreshQueue)return refreshQueue();
   if((!dirty&&!unsavedModels)||confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){dirty=unsavedModels=false;reload()}
 };
-window.addEventListener("hashchange",()=>{
+window.addEventListener("hashchange",event=>{
   if((dirty||unsavedModels)&&!confirm(t("Discard unsaved changes?","Отменить несохранённые изменения?"))){
     history.replaceState(null,"","#settings");return;
   }
   dirty=unsavedModels=false;
-  if(location.hash.startsWith("#projects/")||location.hash==="#projects"){
-    filters.projects=null;
-    if(state.total>3000){page=0;window.scrollTo(0,0);reload(revision);return}
+  const returned=new URL(event.oldURL).hash.startsWith("#project/")&&route()===previousTab;
+  if(!returned&&route()!=="project"){
+    if(location.hash.startsWith("#projects/")||location.hash==="#projects")filters.projects=null;
+    page=0;
   }
-  page=0;
   window.scrollTo(0,0);render();
 });
 document.querySelector(".skip").onclick=e=>{e.preventDefault();main.focus()};

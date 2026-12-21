@@ -25,6 +25,13 @@ struct Queue {
     completed: Vec<i64>,
     pending: VecDeque<Job>,
     failed: Vec<Job>,
+    // Explicit user choices survive both refreshes and restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manual: Vec<i64>,
+    #[serde(skip)]
+    growth: Vec<i64>,
+    #[serde(skip)]
+    reorder: bool,
     started: chrono::DateTime<chrono::Utc>,
     model: String,
     embedding: String,
@@ -33,6 +40,7 @@ struct Queue {
 impl Queue {
     fn finish(&mut self, ok: bool) {
         let mut j = self.pending.pop_front().expect("pending job");
+        self.manual.retain(|id| *id != j.id);
         if ok {
             self.completed.push(j.id);
             self.done += 1
@@ -114,6 +122,21 @@ impl Queue {
         Ok(added)
     }
 
+    async fn refresh_growth(&mut self, db: &mut PgConnection) -> Result<()> {
+        if self.pending.len() < 2 {
+            self.growth.clear();
+            return Ok(());
+        }
+        self.growth = crate::growth::rankings(db)
+            .await?
+            .picks
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        self.reorder = true;
+        Ok(())
+    }
+
     async fn wait<T>(
         &mut self,
         db: &mut PgConnection,
@@ -131,7 +154,11 @@ impl Queue {
         loop {
             tokio::select! {
                 value=&mut task => return Ok(value),
-                _=timer.tick()=>{self.discover(db,key).await?;}
+                _=timer.tick()=>{
+                    self.discover(db,key).await?;
+                    self.refresh_growth(db).await?;
+                    self.sync(db,key,Event::Tick).await?;
+                }
                 _=beat.tick()=>{ self.sync(db,key,Event::Tick).await?; }
             }
         }
@@ -162,6 +189,9 @@ async fn load(db: &mut PgConnection, key: &str, c: &Llm, follow: bool) -> Result
         completed: vec![],
         pending: VecDeque::new(),
         failed: vec![],
+        manual: vec![],
+        growth: vec![],
+        reorder: false,
         started: chrono::Utc::now(),
         model: c.model.clone(),
         embedding: c.embedding_model.clone(),
@@ -287,6 +317,10 @@ async fn run_queue(
         q.retry_failed();
         q.save(&mut lock, &key).await?;
     }
+    q.refresh_growth(&mut lock).await?;
+    if poll.is_none() && q.prioritize(false, &[]) {
+        q.save(&mut lock, &key).await?;
+    }
     tracing::info!(batch=name,total=q.total,done=q.done,model=%q.model,"local batch ready");
     let mut streak = 0u32;
     let mut timer = poll.map(|period| {
@@ -303,7 +337,7 @@ async fn run_queue(
         let Some(j) = next else {
             let Some(t) = &mut timer else { break };
             tokio::select! {
-                _=t.tick()=>{ q.discover(&mut lock,&key).await?; }
+                _=t.tick()=>{ q.discover(&mut lock,&key).await?; q.refresh_growth(&mut lock).await?; }
                 _=tokio::time::sleep(Duration::from_secs(2))=>{}
             }
             continue;
@@ -523,6 +557,67 @@ mod tests {
             .await?;
         assert_eq!(samples, [-5.0, 2.0]);
         assert_eq!(q.known(), [a, b, f, d]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    async fn growth_respects_manual_pause_active_snapshot_and_background(db: PgPool) -> Result<()> {
+        let c = crate::config::Config::load()?.llm;
+        let key = "ollama-batch/main";
+        let (a, _) = add(&db, "active", "a").await?;
+        let (b, _) = add(&db, "ordinary", "b").await?;
+        let (m, _) = add(&db, "manual", "m").await?;
+        let mut conn = db.acquire().await?;
+        let mut q = load(&mut conn, key, &c, true).await?;
+        control::register(&mut conn, "main").await?;
+        assert_eq!(q.sync(&mut conn, key, Event::Claim).await?.unwrap().id, a);
+        let (d, run) = add(&db, "trending", "d").await?;
+        sqlx::query("UPDATE project_snapshots SET raw_data=jsonb_set(raw_data,'{data,activity_commits_7d}','12') WHERE project_id=$1")
+        .bind(d).execute(&db).await?;
+        sqlx::query("UPDATE batch_control SET paused=true,priority=$1")
+            .bind(vec![m])
+            .execute(&db)
+            .await?;
+        assert_eq!(q.discover(&mut conn, key).await?, 1);
+        q.refresh_growth(&mut conn).await?;
+        q.sync(&mut conn, key, Event::Tick).await?;
+        assert_eq!(q.known(), [a, m, d, b]);
+        q.finish(true);
+        q.sync(
+            &mut conn,
+            key,
+            Event::Finished {
+                failure: None,
+                seconds: 1.,
+            },
+        )
+        .await?;
+        let mut q = load(&mut conn, key, &c, true).await?;
+        q.refresh_growth(&mut conn).await?;
+        assert!(q.sync(&mut conn, key, Event::Claim).await?.is_none());
+        sqlx::query("UPDATE batch_control SET paused=false")
+            .execute(&db)
+            .await?;
+        for id in [m, d, b] {
+            let j = q.sync(&mut conn, key, Event::Claim).await?.unwrap();
+            assert_eq!(j.id, id);
+            if id == d {
+                assert_eq!(j.run, run);
+            }
+            q.finish(true);
+            q.sync(
+                &mut conn,
+                key,
+                Event::Finished {
+                    failure: None,
+                    seconds: 1.,
+                },
+            )
+            .await?;
+        }
+        assert!(q.pending.is_empty());
+        assert_eq!(q.discover(&mut conn, key).await?, 0);
+        assert_eq!(q.completed, [a, m, d, b]);
         Ok(())
     }
 

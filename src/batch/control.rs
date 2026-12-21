@@ -19,6 +19,56 @@ impl Queue {
         }
     }
 
+    // Stable sorting keeps normal FIFO order. A failed attempt returns to the
+    // tail rather than blocking fresh projects at the head of a growth list.
+    pub(super) fn prioritize(&mut self, busy: bool, priority: &[i64]) -> bool {
+        if !self.reorder && priority.is_empty() {
+            return false;
+        }
+        self.reorder = false;
+        if !priority.is_empty() {
+            let old = std::mem::take(&mut self.manual);
+            self.manual.extend_from_slice(priority);
+            self.manual
+                .extend(old.into_iter().filter(|id| !priority.contains(id)));
+        }
+        if self.manual.is_empty() && self.growth.is_empty() {
+            return false;
+        }
+        let manual: HashMap<i64, usize> = self
+            .manual
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let growth: HashMap<i64, usize> = self
+            .growth
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let skip = usize::from(busy);
+        let tail = &mut self.pending.make_contiguous()[skip..];
+        let rank = |j: &Job| {
+            if let Some(&i) = manual.get(&j.id) {
+                return (0, i);
+            }
+            if j.attempts == 0
+                && let Some(&i) = growth.get(&j.id)
+            {
+                return (1, i);
+            }
+            (2, 0)
+        };
+        let sorted = tail.is_sorted_by_key(rank);
+        if !sorted {
+            tail.sort_by_cached_key(rank);
+        }
+        !sorted || !priority.is_empty()
+    }
+
     // The web app can request changes but never writes a checkpoint. Apply and
     // acknowledge commands together so a crash cannot lose a priority/retry.
     pub(super) async fn sync(
@@ -38,17 +88,8 @@ impl Queue {
         if retry {
             self.retry_failed();
         }
-        if !priority.is_empty() {
-            let ranks: HashMap<_, _> = priority
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (*id, i))
-                .collect();
-            let skip = usize::from(!finished && active.is_some());
-            self.pending.make_contiguous()[skip..]
-                .sort_by_key(|j| ranks.get(&j.id).copied().unwrap_or(usize::MAX));
-        }
-        if finished || retry || !priority.is_empty() {
+        let changed = self.prioritize(!finished && active.is_some(), &priority);
+        if finished || retry || changed {
             self.updated = chrono::Utc::now();
             self.save(&mut tx, key).await?;
         }

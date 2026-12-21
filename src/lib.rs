@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod config;
+mod growth;
 pub mod http;
 pub mod llm;
 pub mod model;
@@ -7,6 +8,7 @@ pub mod readmes;
 pub mod sandbox;
 pub mod scan;
 pub mod scoring;
+mod search;
 pub mod sources;
 pub mod store;
 pub mod telegram;
