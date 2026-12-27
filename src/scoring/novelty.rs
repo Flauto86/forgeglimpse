@@ -117,7 +117,11 @@ impl<'a> Features<'a> {
             weighted += c * 24.;
             coverage += 24;
         }
-        (coverage > 0).then(|| (weighted / (coverage as f64), coverage, signals))
+        if coverage > 0 {
+            Some((weighted / (coverage as f64), coverage, signals))
+        } else {
+            None
+        }
     }
 }
 
