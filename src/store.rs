@@ -61,6 +61,15 @@ pub async fn watch(db: &PgPool, key: &str, add: bool) -> Result<()> {
     Ok(())
 }
 
+/// Registry results may share both a repository and an API response URL.
+pub(crate) fn evidence_subject(row: &RawProject) -> &str {
+    if matches!(row.source.as_str(), "crates" | "npm" | "pypi") {
+        &row.name
+    } else {
+        ""
+    }
+}
+
 pub async fn record(
     db: &PgPool,
     c: &Config,
@@ -70,6 +79,7 @@ pub async fn record(
 ) -> Result<(i64, Value, RawProject)> {
     let mut r = rows
         .iter()
+        .rev()
         .max_by_key(|p| {
             (
                 p.source == "github",
@@ -93,7 +103,14 @@ pub async fn record(
     .await?;
     let id:i64=sqlx::query_scalar("INSERT INTO projects(canonical,name,url,last_seen,current_data,score) VALUES ($1,$2,$3,$4,$5,'{}') ON CONFLICT(canonical) DO UPDATE SET canonical=excluded.canonical RETURNING id")
  .bind(&key).bind(&r.name).bind(&r.url).bind(r.fetched_at).bind(Json(&r)).fetch_one(&mut *tx).await?;
-    if let Some((score,Json(old)))=sqlx::query_as::<_,(Value,Json<RawProject>)>("SELECT score,raw_data FROM project_scores JOIN project_snapshots USING(project_id,run_id) WHERE project_id=$1 AND run_id=$2").bind(id).bind(run).fetch_optional(&mut *tx).await?{return Ok((id,score,old))}
+    for row in rows {
+        sqlx::query("INSERT INTO project_sources(project_id,source,evidence,fetched_at,raw_data,subject) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(project_id,source,evidence,subject) DO UPDATE SET fetched_at=excluded.fetched_at,raw_data=excluded.raw_data WHERE project_sources.fetched_at < excluded.fetched_at")
+ .bind(id).bind(&row.source).bind(&row.evidence).bind(row.fetched_at).bind(Json(row)).bind(evidence_subject(row)).execute(&mut *tx).await?;
+    }
+    if let Some((score,Json(old)))=sqlx::query_as::<_,(Value,Json<RawProject>)>("SELECT score,raw_data FROM project_scores JOIN project_snapshots USING(project_id,run_id) WHERE project_id=$1 AND run_id=$2").bind(id).bind(run).fetch_optional(&mut *tx).await? {
+        tx.commit().await?;
+        return Ok((id, score, old));
+    }
     for (path, sha, body) in std::mem::take(&mut r.documents) {
         use sha2::{Digest, Sha256};
         let (path, kind) = if path.to_lowercase().starts_with("readme") {
@@ -104,20 +121,50 @@ pub async fn record(
         let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
         crate::readmes::library::archive(&mut tx, id, path, kind, &body, &hash, Some(&sha)).await?;
     }
-    for row in rows {
-        sqlx::query("INSERT INTO project_sources VALUES($1,$2,$3,$4,$5) ON CONFLICT(project_id,source,evidence) DO UPDATE SET fetched_at=excluded.fetched_at,raw_data=excluded.raw_data")
- .bind(id).bind(&row.source).bind(&row.evidence).bind(row.fetched_at).bind(Json(row)).execute(&mut *tx).await?;
-        for field in ["downloads", "pulls"] {
-            if r.data[field].is_null() && row.data[field].is_number() {
-                r.data[field] = row.data[field].clone();
-                r.data[format!("{field}_source")] = json!(row.source)
+    let primary = r.clone();
+    // Other adapters can finish after the primary observation in this scan.
+    // Keep the batch's observed upper bound separate from primary fetched_at.
+    let batch_as_of = rows.iter().map(|row| row.fetched_at).max().unwrap_or(r.fetched_at);
+    r.data["batch_as_of"] = json!(batch_as_of);
+    for field in ["downloads", "pulls"] {
+        let valid = |p: &RawProject| p.data[field].as_i64().is_some_and(|n| n >= 0);
+        let candidate = if valid(&primary) {
+            Some(&primary)
+        } else {
+            rows.iter()
+                .filter(|p| valid(p))
+                // Reverse iteration makes an equal-date observation first-wins.
+                .rev()
+                .max_by_key(|p| p.fetched_at)
+        };
+        if let Some(row) = candidate {
+            r.data[field] = row.data[field].clone();
+            r.data[format!("{field}_source")] = json!(row.source);
+            r.data[format!("{field}_evidence")] = json!(row.evidence);
+            r.data[format!("{field}_as_of")] = json!(row.fetched_at);
+            // Package identity is separate from the repository and the API
+            // response URL, which may be shared by many search results.
+            let subject = row.data["package_url"].as_str().filter(|s| !s.is_empty())
+                .unwrap_or(&row.name);
+            r.data[format!("{field}_subject")] = json!(subject);
+            if field == "downloads" {
+                r.data["download_window"] = row.data["download_window"].clone();
+                if r.data["download_window"].is_null() && row.source == "crates" {
+                    r.data["download_window"] = json!("all");
+                }
             }
         }
     }
-    let sources:Vec<String>=sqlx::query_scalar("SELECT DISTINCT source FROM project_sources WHERE project_id=$1 AND fetched_at>now()-interval '30 days' ORDER BY source").bind(id).fetch_all(&mut *tx).await?;
+    let stored: Vec<String> = sqlx::query_scalar("SELECT DISTINCT source FROM project_sources WHERE project_id=$1 AND fetched_at>$2-interval '30 days' AND fetched_at<=$2 ORDER BY source")
+        .bind(id).bind(r.fetched_at).fetch_all(&mut *tx).await?;
+    // Latest-only storage cannot reconstruct overwritten historical evidence.
+    // Explicit observations in this scan, including a late primary observation,
+    // remain evidence from this batch, never from an unrelated future run.
+    let mut sources: BTreeSet<String> = stored.into_iter().collect();
+    sources.extend(rows.iter().map(|row| row.source.clone()));
     r.data["mentions"] = json!(sources.len());
     r.data["sources"] = json!(sources);
-    let history:Vec<_>=sqlx::query_scalar::<_,Json<RawProject>>("SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND fetched_at>now()-interval '34 days' ORDER BY fetched_at DESC").bind(id).fetch_all(&mut *tx).await?.into_iter().map(|x|x.0).collect();
+    let history:Vec<_>=sqlx::query_scalar::<_,Json<RawProject>>("SELECT raw_data FROM project_snapshots WHERE project_id=$1 AND fetched_at<$2 AND fetched_at>$2-interval '34 days' ORDER BY fetched_at DESC").bind(id).bind(r.fetched_at).fetch_all(&mut *tx).await?.into_iter().map(|x|x.0).collect();
     if let Some(prev) = history.iter().find(|x| x.source == r.source) {
         // A matching push timestamp allows cached evidence, always dated separately.
         if r.data["pushed_at"].is_string()
@@ -157,7 +204,14 @@ pub async fn record(
                 .unwrap_or(json!(prev.fetched_at));
         }
     }
-    if let Some(head)=r.data["head_sha"].as_str()&&let Some(v)=sqlx::query_scalar::<_,Value>("SELECT result FROM project_analyses WHERE project_id=$1 AND task='sandbox' AND input->>'head_sha'=$2 ORDER BY created_at DESC LIMIT 1").bind(id).bind(head).fetch_optional(&mut *tx).await?{r.data["sandbox_ok"]=v["sandbox_ok"].clone()}
+    if let Some(head) = r.data["head_sha"].as_str()
+        && let Some((v, at)) = sqlx::query_as::<_, (Value, DateTime<Utc>)>(
+            "SELECT result,created_at FROM project_analyses WHERE project_id=$1 AND task='sandbox' AND input->>'head_sha'=$2 AND created_at<=$3 ORDER BY created_at DESC,id DESC LIMIT 1")
+            .bind(id).bind(head).bind(r.fetched_at).fetch_optional(&mut *tx).await?
+    {
+        r.data["sandbox_ok"] = v["sandbox_ok"].clone();
+        r.data["sandbox_as_of"] = json!(at);
+    }
     // Preserve lightweight evidence across metadata-only observations of
     // the same revision, without writing cached text to historical snapshots.
     let mut view = r.clone();
@@ -170,7 +224,15 @@ pub async fn record(
         let revision = ["pushed_at", "updated_at", "release"]
             .iter()
             .find(|&&k| old[k].is_string() || r.data[k].is_string());
-        if old["readme_digest"].is_string() && revision.is_some_and(|&k| old[k] == r.data[k]) {
+        let verified_readme = old["readme_as_of"]
+            .as_str()
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+            .is_some_and(|at| at <= r.fetched_at);
+        if old["readme_digest"].is_string()
+            && old["readme_stale"] != true
+            && verified_readme
+            && revision.is_some_and(|&k| old[k] == r.data[k])
+        {
             for k in ["readme", "readme_as_of", "readme_digest"] {
                 view.data[k] = old[k].clone();
             }
@@ -186,6 +248,10 @@ pub async fn record(
         &profiles,
         &c.scanner.denied_licenses,
     );
+    // Calculation time is distinct from the primary observation date.
+    // Cached detail and README evidence keep their own dates in the observation.
+    score["score_as_of"] = json!(Utc::now());
+    score["evidence_as_of"] = json!(view.fetched_at);
     if reasons != json!({}) {
         score["profile_matches"] = reasons;
     }
@@ -204,7 +270,7 @@ pub async fn record(
              'readme_cached_sha', CASE WHEN current_data->'data'->>'readme_stale' = 'true'
                  THEN current_data->'data'->'readme_cached_sha'
                  ELSE current_data->'data'->'readme_sha' END)))
-         ELSE $2 END,score=$3,matches=$4,name=$5,url=$6 WHERE id=$1 AND last_seen<=$7",
+         ELSE $2 END,score=$3,matches=$4,name=$5,url=$6 WHERE id=$1 AND (last_seen<$7 OR (last_seen=$7 AND score='{}'::jsonb))",
     )
  .bind(id).bind(Json(&view)).bind(&score).bind(&matched).bind(&r.name).bind(&r.url).bind(r.fetched_at).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO project_snapshots VALUES($1,$2,$3,$4)")
@@ -291,7 +357,11 @@ pub(crate) async fn rematch_readme(tx: &mut sqlx::PgConnection, c: &Config, id: 
     .fetch_optional(&mut *tx)
     .await?;
     let profiles = active.as_ref().map_or(&c.profiles, |j| &j.0);
-    if profiles.iter().any(|p| !p.rules.is_empty()) {
+    // A fetched README changes scoring inputs even if profile matches do not change.
+    // Only recalculate established scores (or cards subject to explicit profile rules).
+    let scored: bool = sqlx::query_scalar("SELECT coalesce(jsonb_typeof(score->'total')='number',false) FROM projects WHERE id=$1")
+        .bind(id).fetch_one(&mut *tx).await?;
+    if scored || profiles.iter().any(|p| !p.rules.is_empty()) {
         rematch_rows(tx, profiles, &c.scanner.denied_licenses, Some(id)).await?;
     }
     Ok(())
@@ -313,11 +383,18 @@ async fn rematch_rows(
         if rows.is_empty() {
             break;
         }
-        for (id, Json(r), old, previous, old_reasons) in rows {
+        for (id, Json(mut r), old, previous, old_reasons) in rows {
             cursor = id;
+            // Archived excerpts are for display, not evidence for the new revision.
+            if r.data["readme_stale"] == true
+                && let Some(data) = r.data.as_object_mut()
+            {
+                data.remove("readme");
+                data.remove("readme_digest");
+            }
             let (profiles, reasons) = Profile::classify(active, &r);
             let matched: Vec<_> = profiles.iter().map(|p| p.0.clone()).collect();
-            if old == matched && previous == json!(profiles) && reasons == old_reasons {
+            if only.is_none() && old == matched && previous == json!(profiles) && reasons == old_reasons {
                 continue;
             }
             if peers.is_none() {
@@ -334,6 +411,8 @@ async fn rematch_rows(
                 &profiles,
                 denied,
             );
+            score["score_as_of"] = json!(Utc::now());
+            score["evidence_as_of"] = json!(r.fetched_at);
             if reasons != json!({}) {
                 score["profile_matches"] = reasons;
             }

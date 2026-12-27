@@ -33,8 +33,72 @@ async fn status(db: &PgPool, src: &str, count: usize, failed: bool) -> Result<()
     sqlx::query("INSERT INTO source_status(source,status,count) VALUES($1,$2,$3) ON CONFLICT(source) DO UPDATE SET checked_at=now(),status=$2,count=$3").bind(src).bind(state).bind(count as i32).execute(db).await?;
     Ok(())
 }
-async fn mark_profile(db: &PgPool, id: &str, src: &str) -> Result<()> {
-    sqlx::query("WITH stamp AS (INSERT INTO profile_runs(profile_id,source) VALUES($1,$2) ON CONFLICT(profile_id,source) DO UPDATE SET checked_at=now()) UPDATE profiles SET last_scan=now() WHERE id=$1").bind(id).bind(src).execute(db).await?;
+// Candidate checkpoints are not durable until all retained observations have been saved.
+type ObservationKey = (String, String, String, String);
+
+struct Checkpoint {
+    profile: Profile,
+    source: String,
+    evidence: Vec<(ObservationKey, chrono::DateTime<Utc>)>,
+}
+
+fn observation_key(row: &RawProject) -> Option<ObservationKey> {
+    Some((store::canonical(&row.url).ok()?, row.source.clone(), row.evidence.clone(),
+        store::evidence_subject(row).to_owned()))
+}
+
+impl Checkpoint {
+    fn new(profile: &Profile, source: &str, rows: &[RawProject]) -> Option<Self> {
+        Some(Self {
+            profile: profile.clone(),
+            source: source.to_owned(),
+            evidence: rows.iter().map(|row| Some((observation_key(row)?, row.fetched_at))).collect::<Option<Vec<_>>>()?,
+        })
+    }
+
+    fn retained(&self, rows: &HashSet<ObservationKey>) -> bool {
+        self.evidence.iter().all(|(key, _)| rows.contains(key))
+    }
+}
+
+async fn commit_checkpoints(db: &PgPool, run: i64, checked: Vec<Checkpoint>) -> Result<()> {
+    commit_checkpoints_for(db, run, checked, None).await
+}
+
+async fn commit_checkpoints_for(db: &PgPool, run: i64, checked: Vec<Checkpoint>, targeted_key: Option<&str>) -> Result<()> {
+    if checked.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(190110347)")
+        .execute(&mut *tx).await?;
+    for checkpoint in checked {
+        // Replayed groups can have returned early, so verify the evidence really exists.
+        let mut saved = true;
+        for ((canonical, source, evidence, subject), fetched_at) in &checkpoint.evidence {
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects p JOIN project_sources s ON s.project_id=p.id WHERE p.canonical=$1 AND s.source=$2 AND s.evidence=$3 AND s.subject=$4 AND s.fetched_at >= $5)")
+                .bind(canonical).bind(source).bind(evidence).bind(subject).bind(fetched_at).fetch_one(&mut *tx).await?;
+            if !exists {
+                saved = false;
+                break;
+            }
+        }
+        if !saved {
+            continue;
+        }
+        // Settings edits share this lock. An old profile or a failed source cannot advance.
+        sqlx::query("WITH stamp AS (
+            INSERT INTO profile_runs(profile_id,source)
+            SELECT p.id,$2 FROM profiles p WHERE id=$1 AND active AND settings=$3
+              AND coalesce((SELECT value ? $2 FROM settings WHERE key='sources'),true)
+              AND ($5::text IS NULL OR EXISTS(SELECT 1 FROM profile_search q WHERE q.profile_id=p.id AND q.run_key=$5))
+              AND NOT EXISTS(SELECT 1 FROM source_errors e JOIN scan_runs r ON r.id=e.run_id WHERE e.run_id=$4 AND e.source=$2 AND e.id>r.attempt_error_floor)
+            ON CONFLICT(profile_id,source) DO UPDATE SET checked_at=now() RETURNING profile_id
+        ) UPDATE profiles SET last_scan=now() WHERE id IN (SELECT profile_id FROM stamp)")
+            .bind(&checkpoint.profile.id).bind(&checkpoint.source)
+            .bind(Json(&checkpoint.profile)).bind(run).bind(targeted_key).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 async fn due(db: &PgPool, c: &Config, source: &str) -> Result<Vec<Profile>> {
@@ -68,6 +132,7 @@ async fn github(
     http: Http,
     due: &[Profile],
     only: Option<&str>,
+    checked: &mut Vec<Checkpoint>,
 ) -> Result<Vec<RawProject>> {
     let g = Github::new(http, "https://api.github.com");
     let limit = c.scanner.max_projects_per_source;
@@ -103,7 +168,7 @@ async fn github(
         }
         for p in &profiles {
             queries.push((
-                Some(&p.id),
+                Some(*p),
                 profile_query(p, ((limit / 2) / profiles.len()).min(10)),
             ))
         }
@@ -114,10 +179,12 @@ async fn github(
                         failed = true;
                         error(db, run, "github", "incomplete search results").await?;
                     }
-                    rows.append(&mut got);
-                    if let Some(id) = id {
-                        mark_profile(db, id, "github").await?;
+                    if let Some(p) = id
+                        && let Some(checkpoint) = Checkpoint::new(p, "github", &got)
+                    {
+                        checked.push(checkpoint);
                     }
+                    rows.append(&mut got);
                 }
                 Err(e) => {
                     failed = true;
@@ -225,7 +292,8 @@ async fn run_locked(
     if matches!(state.as_str(), "ok" | "partial") {
         return Ok(run);
     }
-    sqlx::query("UPDATE scan_runs SET status='running',finished_at=NULL WHERE id=$1")
+    // Preserve historical diagnostics, but count only errors from this attempt.
+    sqlx::query("UPDATE scan_runs SET status='running',finished_at=NULL,attempt_started_at=now(),attempt_error_floor=coalesce((SELECT max(id) FROM source_errors WHERE run_id=$1),0) WHERE id=$1")
         .bind(run)
         .execute(db)
         .await?;
@@ -237,7 +305,7 @@ async fn run_locked(
         .bind(run)
         .fetch_one(db)
         .await?;
-    let errors = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM source_errors WHERE run_id=$1")
+    let errors = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM source_errors e JOIN scan_runs r ON r.id=e.run_id WHERE e.run_id=$1 AND e.id>r.attempt_error_floor")
         .bind(run)
         .fetch_one(db)
         .await?;
@@ -260,12 +328,22 @@ async fn run_locked(
     Ok(run)
 }
 async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Result<()> {
+    collect_with(db, c, run, only, crate::sources::other::build).await
+}
+
+type CollectorFactory = fn(&str, Http, &[String]) -> Result<Box<dyn SourceCollector>>;
+
+#[cfg(test)]
+mod reliability_tests;
+
+async fn collect_with(db: &PgPool, c: &Config, run: i64, only: Option<&str>, build: CollectorFactory) -> Result<()> {
     let c = &c.effective(db).await?;
     let http = Http::new()?;
     let mut raw = vec![];
+    let mut checked = Vec::new();
     let profiles = due(db, c, "github").await?;
     if only.is_some() || c.scanner.sources.iter().any(|s| s == "github") {
-        raw.extend(github(db, c, run, http.clone(), &profiles, only).await?);
+        raw.extend(github(db, c, run, http.clone(), &profiles, only, &mut checked).await?);
     }
     if only.is_none() {
         use futures_util::{StreamExt, stream};
@@ -281,8 +359,9 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
                 let http = http.clone();
                 async move {
                     let profiles = due(db, c, &src).await?;
-                    let adapter = crate::sources::other::build(&src, http.clone(), &c.scanner.rss)?;
+                    let adapter = build(&src, http.clone(), &c.scanner.rss)?;
                     let mut rows = vec![];
+                    let mut candidate = None;
                     let mut failed = false;
                     let limit = c.scanner.max_projects_per_source;
                     let p = profiles.iter().find(|p| p.accepts(&src));
@@ -298,7 +377,7 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
                         && quota > 0
                     {
                         queries.push((
-                            Some(&p.id),
+                            Some(p),
                             Query {
                                 term: {
                                     let terms=p.search_terms();
@@ -319,10 +398,10 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
                                     failed = true;
                                     error(db, run, &src, "partial response").await?
                                 }
-                                rows.append(&mut got);
-                                if let Some(id) = id {
-                                    mark_profile(db, id, &src).await?;
+                                if let Some(p) = id {
+                                    candidate = Checkpoint::new(p, &src, &got);
                                 }
+                                rows.append(&mut got);
                             }
                             Err(e) => {
                                 failed = true;
@@ -362,16 +441,21 @@ async fn collect(db: &PgPool, c: &Config, run: i64, only: Option<&str>) -> Resul
                         }
                     }
                     status(db, &src, store::distinct(&rows), failed).await?;
-                    Ok::<_, anyhow::Error>(rows)
+                    Ok::<_, anyhow::Error>((rows, candidate))
                 }
             })
             .buffer_unordered(5);
         futures_util::pin_mut!(jobs);
-        while let Some(rows) = jobs.next().await {
-            raw.extend(rows?)
+        while let Some(result) = jobs.next().await {
+            let (rows, candidate) = result?;
+            raw.extend(rows);
+            checked.extend(candidate);
         }
     }
-    persist(db, c, run, raw, only, false).await
+    let retained: HashSet<_> = raw.iter().filter_map(observation_key).collect();
+    checked.retain(|candidate| candidate.retained(&retained));
+    persist(db, c, run, raw, only, false).await?;
+    commit_checkpoints(db, run, checked).await
 }
 
 async fn persist(

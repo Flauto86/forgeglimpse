@@ -95,7 +95,7 @@ pub async fn overview(db: &PgPool, c: &Config) -> Result<Value> {
         "SELECT p.id, (SELECT count(*) FROM projects WHERE matches @> ARRAY[p.id]),p.last_scan,
          coalesce(q.state,'idle'),coalesce(q.errors,0),q.finished_at,
          ARRAY(SELECT DISTINCT e.source FROM source_errors e JOIN scan_runs r ON r.id=e.run_id
-               WHERE r.run_key=q.run_key ORDER BY e.source)
+               WHERE r.run_key=q.run_key AND e.id>r.attempt_error_floor ORDER BY e.source)
          FROM profiles p LEFT JOIN profile_search q ON q.profile_id=p.id WHERE p.active",
     )
     .fetch_all(db)
@@ -178,7 +178,7 @@ pub async fn process_next(db: &PgPool, c: &Config) -> Result<bool> {
     }
     // If the process died, reuse the same run_key and its committed snapshots.
     let result = run_locked(db, &c, &key, None, Some(p)).await;
-    let state:Option<(String,i64)>=sqlx::query_as("SELECT status,(SELECT count(*) FROM source_errors WHERE run_id=r.id) FROM scan_runs r WHERE run_key=$1")
+    let state:Option<(String,i64)>=sqlx::query_as("SELECT status,(SELECT count(*) FROM source_errors e WHERE e.run_id=r.id AND e.id>r.attempt_error_floor) FROM scan_runs r WHERE run_key=$1")
         .bind(&key).fetch_optional(db).await?;
     let (mut status, mut errors) = state.unwrap_or(("failed".into(), 0));
     if let Err(e) = result {
@@ -227,11 +227,19 @@ async fn source(
     p: &Profile,
     src: &str,
     http: Http,
+    build: CollectorFactory,
 ) -> Result<(Vec<RawProject>, bool)> {
     let adapter: Box<dyn SourceCollector> = if src == "github" {
         Box::new(Github::new(http, "https://api.github.com"))
     } else {
-        crate::sources::other::build(src, http, &c.scanner.rss)?
+        match build(src, http, &c.scanner.rss) {
+            Ok(adapter) => adapter,
+            Err(_) => {
+                // Do not expose potentially private adapter configuration in diagnostics.
+                error(db, run, src, "cannot initialize profile source").await?;
+                return Ok((Vec::new(), false));
+            }
+        }
     };
     let mut success = false;
     let mut rows = Vec::new();
@@ -266,6 +274,17 @@ pub(super) async fn collect(
     p: &Profile,
     key: &str,
 ) -> Result<()> {
+    collect_with(db, c, run, p, key, crate::sources::other::build).await
+}
+
+pub(super) async fn collect_with(
+    db: &PgPool,
+    c: &Config,
+    run: i64,
+    p: &Profile,
+    key: &str,
+    build: CollectorFactory,
+) -> Result<()> {
     use futures_util::{StreamExt, TryStreamExt, stream};
     let http = Http::new()?;
     let sources = c
@@ -279,17 +298,21 @@ pub(super) async fn collect(
         .map(|src| {
             let http = http.clone();
             async move {
-                let (rows, ok) = source(db, c, run, p, &src, http).await?;
+                let (rows, ok) = source(db, c, run, p, &src, http, build).await?;
                 Ok::<_, anyhow::Error>((src, rows, ok))
             }
         })
         .buffer_unordered(4);
     let mut raw = vec![];
     let mut checked = Vec::new();
+    let mut any_success = false;
     futures_util::pin_mut!(tasks);
     while let Some((src, mut rows, ok)) = tasks.try_next().await? {
         if ok {
-            checked.push(src);
+            any_success = true;
+            if let Some(candidate) = Checkpoint::new(p, &src, &rows) {
+                checked.push(candidate);
+            }
         }
         raw.append(&mut rows);
     }
@@ -303,22 +326,9 @@ pub(super) async fn collect(
         return Ok(());
     }
     persist(db, c, run, raw, None, true).await?;
-    let mut tx = db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(190110347)")
-        .execute(&mut *tx)
-        .await?;
-    ensure!(!checked.is_empty(), "no profile source completed");
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM profile_search WHERE run_key=$1)")
-        .bind(key)
-        .fetch_one(&mut *tx)
-        .await?
-    {
-        sqlx::query("INSERT INTO profile_runs(profile_id,source) SELECT $1,unnest($2::text[]) ON CONFLICT(profile_id,source) DO UPDATE SET checked_at=now()").bind(&p.id).bind(checked).execute(&mut *tx).await?;
-        sqlx::query("UPDATE profiles SET last_scan=now() WHERE id=$1")
-            .bind(&p.id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    // A partial response is useful, but not a completed checkpoint. The common
+    // commit path verifies persisted timestamps, current-attempt errors, settings
+    // and the targeted queue key under the same settings lock.
+    ensure!(any_success, "no profile source completed");
+    commit_checkpoints_for(db, run, checked, Some(key)).await
 }

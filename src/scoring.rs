@@ -67,8 +67,12 @@ fn growth(report: &mut Score, metrics: &Value) {
             let Some(n) = count(metrics, &key).filter(|v| *v > 0) else {
                 continue;
             };
-            let Some(span) = count(metrics, &format!("span_{days}d_seconds")).filter(|s| *s > 0)
-            else {
+            let span_key = if matches!(metric, "downloads" | "pulls") {
+                format!("{metric}_span_{days}d_seconds")
+            } else {
+                format!("span_{days}d_seconds")
+            };
+            let Some(span) = count(metrics, &span_key).filter(|s| *s > 0) else {
                 continue;
             };
             let hours = span as f64 / 3600.;
@@ -568,39 +572,58 @@ pub fn evaluate(
     let sum =
         |m: &serde_json::Map<String, Value>| m.values().filter_map(Value::as_i64).sum::<i64>();
     let total = (sum(&score.points) - sum(&score.penalties)).clamp(0, 100);
-    let category = if serious > 0 {
-        "небезопасный"
+    let (category, category_reason) = if serious > 0 {
+        ("небезопасный", "security")
     } else if incompatible {
-        "не подходит"
+        ("не подходит", "incompatible_license")
     } else if comparison.duplicate {
-        "дубликат"
+        ("дубликат", "duplicate")
     } else if abandoned {
-        "заброшенный"
+        ("заброшенный", if yes("archived") { "archived" } else { "inactive_over_year" })
     } else if hype {
-        "хайп без подтверждённой ценности"
+        ("хайп без подтверждённой ценности", "hype")
     } else if missing || failed {
-        "интересный, но сырой"
+        ("интересный, но сырой", if missing { "missing_license" } else { "launch_failed" })
     } else if total >= 80 && licensed && recent >= 3 && score.points["growth"].as_i64() >= Some(8) {
-        "срочно проверить"
+        ("срочно проверить", "review_now")
     } else if total >= 55
         && licensed
         && use_case.market
         && score.points["commercial"].as_i64() >= Some(6)
     {
-        "коммерчески интересный"
+        ("коммерчески интересный", "commercial")
     } else if total >= 65 && recent > 0 && licensed {
-        "перспективный"
+        ("перспективный", "promising")
     } else if total >= 40 && licensed && score.points["utility"].as_i64() >= Some(6) {
-        "полезный инструмент"
+        ("полезный инструмент", "utility")
     } else if total >= 20 && score.points["health"].as_i64() < Some(5) {
-        "интересный, но сырой"
+        ("интересный, но сырой", "low_health")
     } else if total >= 10 || priority > 0 {
-        "наблюдать"
+        ("наблюдать", "monitor")
     } else {
-        "не подходит"
+        ("не подходит", "below_threshold")
     };
+    // Persist what the evaluator actually saw, rather than reconstructing
+    // provenance later from a mutable card or newer source rows.
+    let counter = |key: &str| {
+        json!({
+            "value": count(d, key), "source": d[format!("{key}_source")],
+            "subject": d[format!("{key}_subject")], "evidence": d[format!("{key}_evidence")],
+            "as_of": d[format!("{key}_as_of")],
+            "window": if key == "downloads" { d["download_window"].clone() } else { Value::Null }
+        })
+    };
+    let evidence_details = json!({
+        "sources":d["sources"], "mentions":count(d,"mentions"),
+        "batch_as_of":d["batch_as_of"], "detail_as_of":d["detail_as_of"],
+        "readme_as_of":d["readme_as_of"], "readme_present":d["readme"].is_string(),
+        "readme_stale":d["readme_stale"], "sandbox_as_of":d["sandbox_as_of"],
+        "sandbox_ok":d["sandbox_ok"], "partial_errors":d["partial_errors"],
+        "downloads":counter("downloads"), "pulls":counter("pulls")
+    });
     json!({"version":"forgeglimpse/1","source":current.source,"url":current.url,"evidence":current.evidence,"fetched_at":current.fetched_at,
-        "total":total,"category":category,"points":score.points,"penalties":score.penalties,
+        "total":total,"category":category,"category_reason":category_reason,"evidence_details":evidence_details,
+        "points":score.points,"penalties":score.penalties,
         "reasons":score.reasons,"metrics":m,"nearest":comparison.nearest,"kind":comparison.kind,"novelty":comparison.explanation,
         "utility":use_case.utility,"commercial":use_case.commercial,"risks":score.risks,"checks":use_case.checks,
         "serious_findings":serious,"profiles":profiles,
