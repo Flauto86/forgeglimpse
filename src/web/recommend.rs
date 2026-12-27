@@ -1,4 +1,6 @@
 //! Daily local picks. Read-only previews never consume a slot in the history.
+#[cfg(test)]
+mod e01;
 use super::{App, Error, MISSING, Output};
 use axum::{
     Json, Router,
@@ -124,6 +126,16 @@ async fn read(State(a): State<App>, Query(f): Query<Filter>) -> Output {
 }
 
 async fn feed(a: App, f: Filter, save: bool) -> Output {
+    feed_at(a, f, save, None).await
+}
+
+// Internal clock seam: the public routes always use the database clock.
+async fn feed_at(
+    a: App,
+    f: Filter,
+    save: bool,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Output {
     if !f.mark.is_empty() && ((!known(&f.mark) && f.mark != "history") || f.day.is_some()) {
         return Err(Error(StatusCode::BAD_REQUEST, "Invalid view"));
     }
@@ -150,10 +162,12 @@ async fn feed(a: App, f: Filter, save: bool) -> Output {
     {
         return Err(Error(StatusCode::NOT_FOUND, "Profile not found"));
     }
-    let today =
-        sqlx::query_scalar::<_, NaiveDate>("SELECT (now() AT TIME ZONE 'Europe/Moscow')::date")
-            .fetch_one(&mut *tx)
-            .await?;
+    let today = sqlx::query_scalar::<_, NaiveDate>(
+        "SELECT (coalesce($1::timestamptz, now()) AT TIME ZONE 'Europe/Moscow')::date",
+    )
+    .bind(at)
+    .fetch_one(&mut *tx)
+    .await?;
     let mut ids: Vec<i64> = if !f.mark.is_empty() {
         sqlx::query_scalar(
             "SELECT e.project_id FROM recommendation_latest e JOIN projects p ON p.id=e.project_id
