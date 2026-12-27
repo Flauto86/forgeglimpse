@@ -18,12 +18,18 @@ fn score(data: Value) -> Value {
 
 #[test]
 fn b06_same_canonical_project_is_not_its_own_duplicate() {
-    let words = (1..100).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+    let words = (1..100)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let p = project(json!({"readme":words,"structure":["src","main.rs","db.rs","Cargo.toml"]}));
     let mut alias = p.clone();
     alias.url = "https://www.github.com/ORG/A.git?ref=example".into();
     let r = evaluate(&p, &[], &[alias], &[], &[]);
-    assert_ne!(r["category"], "дубликат", "canonical alias was compared as different project");
+    assert_ne!(
+        r["category"], "дубликат",
+        "canonical alias was compared as different project"
+    );
     assert!(r["nearest"].is_null());
 }
 
@@ -37,19 +43,33 @@ fn b06_incompatible_counter_origins_do_not_measure_growth() {
         "downloads_evidence":"https://registry.npmjs.org/tool"}));
     previous.fetched_at -= Duration::days(7);
     let r = evaluate(&p, &[previous.clone()], &[], &[], &[]);
-    assert!(r["metrics"]["downloads_7d"].is_null(), "different registry counters are incomparable");
+    assert!(
+        r["metrics"]["downloads_7d"].is_null(),
+        "different registry counters are incomparable"
+    );
     assert_eq!(r["points"]["growth"], 0);
     previous.data = json!({"downloads":20000,"downloads_source":"crates",
         "downloads_subject":"https://crates.io/crates/other","downloads_as_of":"2026-06-08T12:00:00Z",
         "downloads_evidence":"https://crates.io/api/v1/crates/other"});
-    assert!(history::metrics(&p, &[previous.clone()])["downloads_7d"].is_null(),
-        "different packages in one registry are incomparable");
+    assert!(
+        history::metrics(&p, &[previous.clone()])["downloads_7d"].is_null(),
+        "different packages in one registry are incomparable"
+    );
     previous.data["downloads_subject"] = p.data["downloads_subject"].clone();
-    assert_eq!(history::metrics(&p, &[previous.clone()])["downloads_7d"], 0,
-        "same observed counter with no change must remain zero even if endpoint differs");
-    previous.data.as_object_mut().unwrap().remove("downloads_as_of");
-    assert!(history::metrics(&p, &[previous])["downloads_7d"].is_null(),
-        "legacy merged counter time is unknown");
+    assert_eq!(
+        history::metrics(&p, &[previous.clone()])["downloads_7d"],
+        0,
+        "same observed counter with no change must remain zero even if endpoint differs"
+    );
+    previous
+        .data
+        .as_object_mut()
+        .unwrap()
+        .remove("downloads_as_of");
+    assert!(
+        history::metrics(&p, &[previous])["downloads_7d"].is_null(),
+        "legacy merged counter time is unknown"
+    );
 }
 
 #[test]
@@ -73,8 +93,10 @@ fn b06_counter_interval_uses_its_own_observations() {
     let mut before = now.clone();
     before.fetched_at -= Duration::days(7);
     before.data["downloads"] = json!(10);
-    assert!(history::metrics(&now, &[before.clone()])["downloads_7d"].is_null(),
-        "one shared observation time cannot establish growth");
+    assert!(
+        history::metrics(&now, &[before.clone()])["downloads_7d"].is_null(),
+        "one shared observation time cannot establish growth"
+    );
     let mut next = now.clone();
     next.data["downloads_as_of"] = json!(now.fetched_at);
     let measured = history::metrics(&next, &[before]);
@@ -93,14 +115,17 @@ fn b06_counter_baseline_uses_comparable_measurement() {
     compatible.fetched_at -= Duration::days(7) + Duration::hours(1);
     compatible.data["downloads_as_of"] = json!(compatible.fetched_at);
     compatible.data["downloads"] = json!(10);
-    let m = history::metrics(&now, &[nearest,compatible]);
+    let m = history::metrics(&now, &[nearest, compatible]);
     assert_eq!(m["downloads_7d"], 19990);
-    assert_eq!(m["downloads_span_7d_seconds"], 7*86400+3600);
+    assert_eq!(m["downloads_span_7d_seconds"], 7 * 86400 + 3600);
 }
 
 #[test]
 fn b06_novelty_excludes_future_peer() {
-    let words = (1..100).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+    let words = (1..100)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let p = project(json!({"readme":words,"structure":["src","main.rs","db.rs","Cargo.toml"]}));
     let mut other = p.clone();
     other.url = "https://github.com/other/a".into();
@@ -109,7 +134,10 @@ fn b06_novelty_excludes_future_peer() {
     assert_ne!(r["category"], "дубликат");
     assert!(r["nearest"].is_null());
     other.fetched_at -= Duration::days(2);
-    assert_eq!(evaluate(&p, &[], &[other], &[], &[])["category"], "дубликат");
+    assert_eq!(
+        evaluate(&p, &[], &[other], &[], &[])["category"],
+        "дубликат"
+    );
 }
 
 #[test]
@@ -218,9 +246,9 @@ fn c01_score_saves_only_actual_evidence_provenance() {
         "downloads_evidence":"https://crates.io/api/v1/crates?q=tool","downloads_as_of":"2026-06-15T12:00:01Z",
         "download_window":"all","batch_as_of":"2026-06-15T12:00:01Z",
         "readme":"Documentation","readme_as_of":"2026-06-14T12:00:00Z","partial_errors":["details"]}));
-    let result = evaluate(&p,&[],&[],&[],&[]);
+    let result = evaluate(&p, &[], &[], &[], &[]);
     let evidence = &result["evidence_details"];
-    assert_eq!(evidence["sources"], json!(["github","crates"]));
+    assert_eq!(evidence["sources"], json!(["github", "crates"]));
     assert_eq!(evidence["downloads"]["value"], 70);
     assert_eq!(evidence["downloads"]["source"], "crates");
     assert_eq!(evidence["downloads"]["as_of"], "2026-06-15T12:00:01Z");

@@ -160,32 +160,60 @@ async fn repeated_enqueue_and_newer_observation(db: PgPool) -> Result<()> {
 async fn b02_readme_refresh_recalculates_score_without_profile_change(db: PgPool) -> Result<()> {
     let mut c = Config::load()?;
     c.profiles.clear();
-    let raw = crate::model::RawProject::new("github", "fixture/b02-readme",
-        "https://github.com/fixture/b02-readme", "synthetic");
-    let run: i64 = sqlx::query_scalar("INSERT INTO scan_runs(run_key) VALUES('b02-readme') RETURNING id")
-        .fetch_one(&db).await?;
+    let raw = crate::model::RawProject::new(
+        "github",
+        "fixture/b02-readme",
+        "https://github.com/fixture/b02-readme",
+        "synthetic",
+    );
+    let run: i64 =
+        sqlx::query_scalar("INSERT INTO scan_runs(run_key) VALUES('b02-readme') RETURNING id")
+            .fetch_one(&db)
+            .await?;
     let (id, before, _) = crate::store::record(&db, &c, run, &[raw], &[]).await?;
     assert_eq!(before["points"]["docs"], 0);
     enqueue(&db).await?;
     let job = claim(&db, "github.com").await?.unwrap();
     let text = "Synthetic documentation for verification. ".repeat(40);
-    save(&db, &c, &job, Outcome {
-        state: "ready", excerpt: Some(text.clone()), digest: Some("synthetic-digest".into()),
-        ..Outcome::default()
-    }).await?;
+    save(
+        &db,
+        &c,
+        &job,
+        Outcome {
+            state: "ready",
+            excerpt: Some(text.clone()),
+            digest: Some("synthetic-digest".into()),
+            ..Outcome::default()
+        },
+    )
+    .await?;
     let (current, score): (serde_json::Value, serde_json::Value) =
         sqlx::query_as("SELECT current_data,score FROM projects WHERE id=$1")
-            .bind(id).fetch_one(&db).await?;
+            .bind(id)
+            .fetch_one(&db)
+            .await?;
     assert_eq!(current["data"]["readme"], text);
-    assert_eq!(score["points"]["docs"], 3, "README evidence and current docs score diverge");
+    assert_eq!(
+        score["points"]["docs"], 3,
+        "README evidence and current docs score diverge"
+    );
     assert_eq!(score["evidence_as_of"], before["evidence_as_of"]);
-    let initial: chrono::DateTime<chrono::Utc> = serde_json::from_value(before["score_as_of"].clone())?;
-    let refreshed: chrono::DateTime<chrono::Utc> = serde_json::from_value(score["score_as_of"].clone())?;
+    let initial: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(before["score_as_of"].clone())?;
+    let refreshed: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(score["score_as_of"].clone())?;
     assert!(refreshed >= initial);
     assert!(current["data"]["readme_as_of"].is_string());
-    let historical: serde_json::Value = sqlx::query_scalar("SELECT score FROM project_scores WHERE project_id=$1 AND run_id=$2")
-        .bind(id).bind(run).fetch_one(&db).await?;
-    assert_eq!(historical, before, "README refresh changed historical score");
+    let historical: serde_json::Value =
+        sqlx::query_scalar("SELECT score FROM project_scores WHERE project_id=$1 AND run_id=$2")
+            .bind(id)
+            .bind(run)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        historical, before,
+        "README refresh changed historical score"
+    );
     Ok(())
 }
 

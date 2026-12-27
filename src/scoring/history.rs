@@ -44,10 +44,15 @@ fn counter(p: &RawProject, key: &str) -> Option<(String, String, DateTime<Utc>, 
         return None;
     }
     let (subject, at) = if explicit.is_some() {
-        (text(d, &format!("{key}_subject"))?.to_owned(),
-         timestamp(d, &format!("{key}_as_of"))?)
+        (
+            text(d, &format!("{key}_subject"))?.to_owned(),
+            timestamp(d, &format!("{key}_as_of"))?,
+        )
     } else {
-        (text(d, "package_url").unwrap_or(&p.name).to_owned(), p.fetched_at)
+        (
+            text(d, "package_url").unwrap_or(&p.name).to_owned(),
+            p.fetched_at,
+        )
     };
     let cutoff = timestamp(d, "batch_as_of").unwrap_or(p.fetched_at);
     if subject.is_empty() || at > cutoff {
@@ -56,14 +61,25 @@ fn counter(p: &RawProject, key: &str) -> Option<(String, String, DateTime<Utc>, 
     Some((source.to_owned(), subject, at, count(d, key)?))
 }
 
-fn counter_delta(now: &RawProject, previous: Option<&RawProject>, key: &str, days: i64) -> Option<(i64, i64)> {
+fn counter_delta(
+    now: &RawProject,
+    previous: Option<&RawProject>,
+    key: &str,
+    days: i64,
+) -> Option<(i64, i64)> {
     let (source, subject, at, value) = counter(now, key)?;
     let (old_source, old_subject, old_at, old_value) = counter(previous?, key)?;
     let span = (at - old_at).num_seconds();
     let seconds = days * 86_400;
-    let tolerance = match days { 1 => 6, 30 => 72, _ => 24 } * 3600;
-    if source != old_source || subject != old_subject
-        || !(seconds - 900..=seconds + tolerance).contains(&span) {
+    let tolerance = match days {
+        1 => 6,
+        30 => 72,
+        _ => 24,
+    } * 3600;
+    if source != old_source
+        || subject != old_subject
+        || !(seconds - 900..=seconds + tolerance).contains(&span)
+    {
         return None;
     }
     Some((value - old_value, span))
@@ -169,7 +185,8 @@ pub(super) fn metrics(now: &RawProject, history: &[RawProject]) -> Value {
             let key = if k == "stars" { "growth" } else { k };
             if matches!(k, "downloads" | "pulls") {
                 // Choose the nearest compatible measurement by its own time.
-                let change = history.iter()
+                let change = history
+                    .iter()
                     .filter(|p| p.fetched_at < now.fetched_at)
                     .filter_map(|p| counter_delta(now, Some(p), k, days))
                     .min_by_key(|(_, span)| (span - days * 86_400).unsigned_abs());

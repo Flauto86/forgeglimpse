@@ -579,11 +579,25 @@ pub fn evaluate(
     } else if comparison.duplicate {
         ("дубликат", "duplicate")
     } else if abandoned {
-        ("заброшенный", if yes("archived") { "archived" } else { "inactive_over_year" })
+        (
+            "заброшенный",
+            if yes("archived") {
+                "archived"
+            } else {
+                "inactive_over_year"
+            },
+        )
     } else if hype {
         ("хайп без подтверждённой ценности", "hype")
     } else if missing || failed {
-        ("интересный, но сырой", if missing { "missing_license" } else { "launch_failed" })
+        (
+            "интересный, но сырой",
+            if missing {
+                "missing_license"
+            } else {
+                "launch_failed"
+            },
+        )
     } else if total >= 80 && licensed && recent >= 3 && score.points["growth"].as_i64() >= Some(8) {
         ("срочно проверить", "review_now")
     } else if total >= 55

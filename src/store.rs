@@ -124,7 +124,11 @@ pub async fn record(
     let primary = r.clone();
     // Other adapters can finish after the primary observation in this scan.
     // Keep the batch's observed upper bound separate from primary fetched_at.
-    let batch_as_of = rows.iter().map(|row| row.fetched_at).max().unwrap_or(r.fetched_at);
+    let batch_as_of = rows
+        .iter()
+        .map(|row| row.fetched_at)
+        .max()
+        .unwrap_or(r.fetched_at);
     r.data["batch_as_of"] = json!(batch_as_of);
     for field in ["downloads", "pulls"] {
         let valid = |p: &RawProject| p.data[field].as_i64().is_some_and(|n| n >= 0);
@@ -144,7 +148,9 @@ pub async fn record(
             r.data[format!("{field}_as_of")] = json!(row.fetched_at);
             // Package identity is separate from the repository and the API
             // response URL, which may be shared by many search results.
-            let subject = row.data["package_url"].as_str().filter(|s| !s.is_empty())
+            let subject = row.data["package_url"]
+                .as_str()
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&row.name);
             r.data[format!("{field}_subject")] = json!(subject);
             if field == "downloads" {
@@ -359,8 +365,12 @@ pub(crate) async fn rematch_readme(tx: &mut sqlx::PgConnection, c: &Config, id: 
     let profiles = active.as_ref().map_or(&c.profiles, |j| &j.0);
     // A fetched README changes scoring inputs even if profile matches do not change.
     // Only recalculate established scores (or cards subject to explicit profile rules).
-    let scored: bool = sqlx::query_scalar("SELECT coalesce(jsonb_typeof(score->'total')='number',false) FROM projects WHERE id=$1")
-        .bind(id).fetch_one(&mut *tx).await?;
+    let scored: bool = sqlx::query_scalar(
+        "SELECT coalesce(jsonb_typeof(score->'total')='number',false) FROM projects WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
     if scored || profiles.iter().any(|p| !p.rules.is_empty()) {
         rematch_rows(tx, profiles, &c.scanner.denied_licenses, Some(id)).await?;
     }
@@ -394,7 +404,11 @@ async fn rematch_rows(
             }
             let (profiles, reasons) = Profile::classify(active, &r);
             let matched: Vec<_> = profiles.iter().map(|p| p.0.clone()).collect();
-            if only.is_none() && old == matched && previous == json!(profiles) && reasons == old_reasons {
+            if only.is_none()
+                && old == matched
+                && previous == json!(profiles)
+                && reasons == old_reasons
+            {
                 continue;
             }
             if peers.is_none() {

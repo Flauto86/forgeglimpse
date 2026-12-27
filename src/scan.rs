@@ -43,8 +43,12 @@ struct Checkpoint {
 }
 
 fn observation_key(row: &RawProject) -> Option<ObservationKey> {
-    Some((store::canonical(&row.url).ok()?, row.source.clone(), row.evidence.clone(),
-        store::evidence_subject(row).to_owned()))
+    Some((
+        store::canonical(&row.url).ok()?,
+        row.source.clone(),
+        row.evidence.clone(),
+        store::evidence_subject(row).to_owned(),
+    ))
 }
 
 impl Checkpoint {
@@ -52,7 +56,10 @@ impl Checkpoint {
         Some(Self {
             profile: profile.clone(),
             source: source.to_owned(),
-            evidence: rows.iter().map(|row| Some((observation_key(row)?, row.fetched_at))).collect::<Option<Vec<_>>>()?,
+            evidence: rows
+                .iter()
+                .map(|row| Some((observation_key(row)?, row.fetched_at)))
+                .collect::<Option<Vec<_>>>()?,
         })
     }
 
@@ -65,13 +72,19 @@ async fn commit_checkpoints(db: &PgPool, run: i64, checked: Vec<Checkpoint>) -> 
     commit_checkpoints_for(db, run, checked, None).await
 }
 
-async fn commit_checkpoints_for(db: &PgPool, run: i64, checked: Vec<Checkpoint>, targeted_key: Option<&str>) -> Result<()> {
+async fn commit_checkpoints_for(
+    db: &PgPool,
+    run: i64,
+    checked: Vec<Checkpoint>,
+    targeted_key: Option<&str>,
+) -> Result<()> {
     if checked.is_empty() {
         return Ok(());
     }
     let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock_shared(190110347)")
-        .execute(&mut *tx).await?;
+        .execute(&mut *tx)
+        .await?;
     for checkpoint in checked {
         // Replayed groups can have returned early, so verify the evidence really exists.
         let mut saved = true;
@@ -336,7 +349,13 @@ type CollectorFactory = fn(&str, Http, &[String]) -> Result<Box<dyn SourceCollec
 #[cfg(test)]
 mod reliability_tests;
 
-async fn collect_with(db: &PgPool, c: &Config, run: i64, only: Option<&str>, build: CollectorFactory) -> Result<()> {
+async fn collect_with(
+    db: &PgPool,
+    c: &Config,
+    run: i64,
+    only: Option<&str>,
+    build: CollectorFactory,
+) -> Result<()> {
     let c = &c.effective(db).await?;
     let http = Http::new()?;
     let mut raw = vec![];
