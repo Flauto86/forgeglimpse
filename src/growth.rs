@@ -207,7 +207,11 @@ fn build(samples: &[Sample], now: Stamp, limit: usize, oldest: Option<Stamp>) ->
 }
 
 pub(crate) async fn rankings(db: &mut PgConnection) -> Result<Rankings> {
-    let now = Utc::now();
+    rankings_at(db, Utc::now()).await
+}
+
+// Same production query; tests supply a frozen observation window.
+pub(crate) async fn rankings_at(db: &mut PgConnection, now: Stamp) -> Result<Rankings> {
     let limit = sqlx::query_scalar::<_, Value>("SELECT value FROM settings WHERE key=$1")
         .bind(LIMIT_KEY)
         .fetch_optional(&mut *db)

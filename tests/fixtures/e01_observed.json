@@ -1,0 +1,327 @@
+{
+  "external_api": {
+    "requests": 0,
+    "scope": "local feed/ranker only; no collection or model calls"
+  },
+  "fixture": "e01-v1",
+  "growth": {
+    "activity_count": 0,
+    "coverage": 67,
+    "duplicate_family_slots": 2,
+    "duplicate_ids": 0,
+    "lists": [
+      {
+        "days": 7,
+        "eligible": 62,
+        "metric": "stars",
+        "rows": 50
+      },
+      {
+        "days": 7,
+        "eligible": 61,
+        "metric": "percent",
+        "rows": 50
+      },
+      {
+        "days": 7,
+        "eligible": 0,
+        "metric": "commits",
+        "rows": 0
+      },
+      {
+        "days": 7,
+        "eligible": 0,
+        "metric": "prs",
+        "rows": 0
+      },
+      {
+        "days": 30,
+        "eligible": 62,
+        "metric": "stars",
+        "rows": 50
+      },
+      {
+        "days": 30,
+        "eligible": 57,
+        "metric": "percent",
+        "rows": 50
+      },
+      {
+        "days": 30,
+        "eligible": 0,
+        "metric": "commits",
+        "rows": 0
+      },
+      {
+        "days": 30,
+        "eligible": 0,
+        "metric": "prs",
+        "rows": 0
+      }
+    ],
+    "ordered_ids": [
+      2,
+      11,
+      17,
+      18,
+      31,
+      15,
+      25,
+      1,
+      20,
+      9,
+      6,
+      28,
+      34,
+      22,
+      69,
+      26,
+      35,
+      70,
+      3,
+      36,
+      4,
+      67,
+      27,
+      37,
+      68,
+      32,
+      38,
+      13,
+      65,
+      39,
+      63,
+      19,
+      40,
+      64,
+      41,
+      61,
+      29,
+      42,
+      62,
+      43,
+      12,
+      45,
+      59,
+      46,
+      60,
+      47,
+      57,
+      48,
+      58,
+      49
+    ]
+  },
+  "local_invocations": {
+    "feed_per_scenario": 8,
+    "growth": 2,
+    "rate_per_scenario": 1
+  },
+  "recommend": {
+    "after_combined_ai_scope": {
+      "duplicate_family_slots": 0,
+      "duplicate_ids": 0,
+      "judged": 8,
+      "judged_candidate_count": 16,
+      "judged_candidate_retrieval": 0.5,
+      "judged_coverage": 0.8,
+      "judged_precision": 0.75,
+      "ordered_ids": [
+        22,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        31,
+        38,
+        46
+      ],
+      "precision_at_10_lower_bound": 0.6,
+      "previously_unseen": 10,
+      "profile_mix_multi_membership": {
+        "ai": 10
+      },
+      "relevant": 6,
+      "returned": 10,
+      "source_mix": {
+        "github": 9,
+        "gitlab": 1
+      },
+      "unjudged": 2,
+      "unknown_stars": 1
+    },
+    "fresh_by_scope": {
+      "ai": {
+        "duplicate_family_slots": 1,
+        "duplicate_ids": 0,
+        "judged": 10,
+        "judged_candidate_count": 16,
+        "judged_candidate_retrieval": 0.625,
+        "judged_coverage": 1,
+        "judged_precision": 0.8,
+        "ordered_ids": [
+          18,
+          17,
+          19,
+          32,
+          20,
+          22,
+          24,
+          25,
+          26,
+          27
+        ],
+        "precision_at_10_lower_bound": 0.8,
+        "previously_unseen": 10,
+        "profile_mix_multi_membership": {
+          "ai": 10,
+          "music": 1
+        },
+        "relevant": 8,
+        "returned": 10,
+        "source_mix": {
+          "github": 9,
+          "gitlab": 1
+        },
+        "unjudged": 0,
+        "unknown_stars": 1
+      },
+      "music": {
+        "duplicate_family_slots": 1,
+        "duplicate_ids": 0,
+        "judged": 10,
+        "judged_candidate_count": 17,
+        "judged_candidate_retrieval": 0.5882352941176471,
+        "judged_coverage": 1,
+        "judged_precision": 0.8,
+        "ordered_ids": [
+          2,
+          1,
+          3,
+          32,
+          4,
+          6,
+          8,
+          9,
+          10,
+          11
+        ],
+        "precision_at_10_lower_bound": 0.8,
+        "previously_unseen": 10,
+        "profile_mix_multi_membership": {
+          "ai": 1,
+          "music": 10
+        },
+        "relevant": 8,
+        "returned": 10,
+        "source_mix": {
+          "github": 9,
+          "gitlab": 1
+        },
+        "unjudged": 0,
+        "unknown_stars": 1
+      }
+    },
+    "fresh_combined": {
+      "duplicate_family_slots": 2,
+      "duplicate_ids": 0,
+      "judged": 10,
+      "judged_candidate_count": 32,
+      "judged_candidate_retrieval": 0.3125,
+      "judged_coverage": 1,
+      "judged_precision": 0.8,
+      "ordered_ids": [
+        18,
+        2,
+        17,
+        1,
+        19,
+        3,
+        32,
+        4,
+        20,
+        6
+      ],
+      "precision_at_10_lower_bound": 0.8,
+      "previously_unseen": 10,
+      "profile_mix_multi_membership": {
+        "ai": 5,
+        "music": 6
+      },
+      "relevant": 8,
+      "returned": 10,
+      "source_mix": {
+        "github": 10
+      },
+      "unjudged": 0,
+      "unknown_stars": 0
+    },
+    "historical": [
+      18,
+      2,
+      17,
+      1,
+      19,
+      3,
+      32,
+      4,
+      20,
+      6
+    ],
+    "marked": 18,
+    "next_day": {
+      "duplicate_family_slots": 0,
+      "duplicate_ids": 0,
+      "judged": 5,
+      "judged_candidate_count": 32,
+      "judged_candidate_retrieval": 0.15625,
+      "judged_coverage": 0.5,
+      "judged_precision": 0.6,
+      "ordered_ids": [
+        8,
+        54,
+        9,
+        62,
+        10,
+        36,
+        11,
+        52,
+        12,
+        60
+      ],
+      "precision_at_10_lower_bound": 0.3,
+      "previously_unseen": 10,
+      "profile_mix_multi_membership": {
+        "ai": 5,
+        "music": 5
+      },
+      "relevant": 3,
+      "returned": 10,
+      "source_mix": {
+        "github": 9,
+        "gitlab": 1
+      },
+      "unjudged": 5,
+      "unknown_stars": 1
+    },
+    "same_day_reopen": [
+      18,
+      2,
+      17,
+      1,
+      19,
+      3,
+      32,
+      4,
+      20,
+      6
+    ]
+  },
+  "timing_ms": {
+    "growth": 5.4505609999999995,
+    "repeat": 46.050115000000005,
+    "scenario": 79.018929
+  }
+}
