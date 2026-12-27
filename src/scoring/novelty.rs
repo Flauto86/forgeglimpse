@@ -117,7 +117,11 @@ impl<'a> Features<'a> {
             weighted += c * 24.;
             coverage += 24;
         }
-        (coverage > 0).then(|| (weighted / (coverage as f64), coverage, signals))
+        if coverage > 0 {
+            Some((weighted / (coverage as f64), coverage, signals))
+        } else {
+            None
+        }
     }
 }
 
@@ -137,10 +141,17 @@ pub(super) fn compare(current: &RawProject, peers: &[RawProject], content: &str)
     let mut compared = 0;
     let mut rich = 0;
     let mut strongest = 0f64;
-    for peer in peers
-        .iter()
-        .filter(|p| !p.url.eq_ignore_ascii_case(&current.url))
-    {
+    let canonical = crate::store::canonical(&current.url).ok();
+    let cutoff = text(&current.data, "batch_as_of")
+        .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+        .unwrap_or(current.fetched_at);
+    for peer in peers.iter().filter(|p| {
+        p.fetched_at <= cutoff
+            && !p.url.eq_ignore_ascii_case(&current.url)
+            && !canonical
+                .as_ref()
+                .is_some_and(|key| crate::store::canonical(&p.url).is_ok_and(|other| &other == key))
+    }) {
         let Some((score, coverage, signals)) = target.compare(&Features::new(peer)) else {
             continue;
         };

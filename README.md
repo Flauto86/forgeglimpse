@@ -19,6 +19,8 @@
 
 Both open at **[127.0.0.1:17862](http://127.0.0.1:17862)**. Use one installation at a time on this port. This is a single-user local app with no login. Keep it on loopback.
 
+**Fresh installation only:** the launch commands below assume an empty database. If you have an existing database or Compose volumes, follow [Upgrading an existing installation (0017–0018)](#upgrading-an-existing-installation-00170018) before starting any new executable or container. Do not use these commands as an upgrade shortcut.
+
 ### Native application
 
 1. Download and extract the [release](https://github.com/Flauto86/forgeglimpse/releases) for Windows x64, Linux x64 (GNU) or Apple silicon. Keep `config/` next to the executable. The archives are unsigned. Compare the archive's SHA-256 with `SHA256SUMS`.
@@ -91,17 +93,30 @@ Open **Alternatives** to review discovery tools and components. ForgeGlimpse ind
 
 Expand **Architecture analysis** on a project to inspect likely layers, entry points, dependencies and file relationships. Open a numbered reference to see the saved source lines. For GitHub use **Collect architecture files**, then **Refresh analysis** after collection. Active GitHub alternatives get priority automatically. Static analysis runs locally without Ollama or executing project code. Archived files can span revisions.
 
-Back up PostgreSQL, configuration and the encryption key. Update the app and worker together with existing volumes and queue name. Migrations 0014–0016 run automatically on startup.
+### Upgrading an existing installation (0017–0018)
 
-### Upgrading to beta.9
+**A maintenance outage is required. No rolling upgrade.** Migration 0018 changes the `project_sources` primary key; old writers use an incompatible conflict target. SQLx runs migrations when the application connects, including on CLI startup. Do not start a new version against an existing database alongside any old process. Do not use the fresh-install Compose command to upgrade in place.
 
-Migrations 0011–0013 run on startup. The continuous worker automatically revisits missing parts of older local analyses when enough new evidence is available. Large archives can generate a backlog. Use **AI queue** to see the reason and pause or resume.
+The following procedure assumes a verified pre-upgrade migration ledger 1–16. If the actual version differs or any migration is incomplete, stop and establish a separate migration path. See the [Stage D rehearsal and detailed runbook](docs/reliability-stage-d.md) for evidence and recovery checks. Its synthetic timings are not production estimates.
 
-Back up PostgreSQL, configuration, the encryption key and worker state. Stop the optional worker, update the server and worker together, and keep the same database and volumes. Migrations run automatically. Use the same queue name and models to resume. The optional `quality-repair catalog` command previews flagged jobs. Applying the plan requires a stopped worker and an explicit `--apply`.
+1. Identify the actual database and running version, pin both old and new release artifacts, agree on a maintenance window and acceptable recovery time/data loss. Rehearse on an isolated representative restore; check space for the dump, restore, index rebuild and WAL, and establish lock/statement timeouts.
+2. Freeze writes: stop the app, optional `ollama-batch`, schedulers, manual or external CLI jobs and any other writers; disable their automatic restart/reconnect, close incoming write traffic, and verify no unexpected sessions or open transactions. Leave PostgreSQL running.
+3. Create a durable, protected `pg_dump -Fc` outside the source volume; record its SHA-256, migration ledger/checksums, key counts, sequences and integrity checks. Preserve configuration, roles/globals, credentials and `ai_state`/the matching encryption key separately; never expose secrets. Restore the dump into a separate empty, isolated database with `pg_restore --exit-on-error --single-transaction` and verify data, ledger, sequences and the old artifact. **Stop if restore or verification fails.**
+4. Before migration capture a baseline of schema, ledger, data, profiles, keywords and queue state. Run the approved new artifact's `migrate` command once, with the exact verified target and no concurrent app/worker. Expect 0017/0018 schema changes, registry `subject` backfill, and profile/keyword synchronization. Verify ledger 1–18, unchanged earlier checksums, the four-column primary key and preservation of existing observations and history. Stop on errors, timeouts, unexpected data changes or unknown ledger state; do not retry blindly.
+5. Capture a new baseline immediately before first `serve`. It is also a write boundary: rematching, local radar and queued workers can change state even when setup is incomplete, with no sources and AI/Telegram disabled. Rehearse and record an explicit allowlist of expected writes before this step, restrict external interactions, compare the post-start database and logs, and verify health, API, history, diagnostics and queues. Stop on unexplained changes, missing rows, errors, or unexpected external activity. Reopen normal traffic and enable new-version workers gradually only after the checks pass and the operator approves.
+6. Rollback is not just an executable downgrade. If normal writes have not resumed and the operator has confirmed that only the expected, discardable migration/startup changes occurred, stop new writers, restore the verified pre-upgrade backup into a **separate** database, verify ledger 1–16 and the matching old artifact/key, then switch only after verification. Always keep the upgraded database intact. If startup changes are unexpected or normal writes have resumed, freeze writes, preserve post-upgrade state and explicitly decide whether a forward fix or a restore with accepted data loss/replay is appropriate. Never run old writers against ledger 1–18, narrow the primary key in place, or restore over the upgraded database.
+
+Keep the single-user interface on loopback; it has no authentication. See [security and privacy](SECURITY.md).
+
+### Historical beta.9 changes
+
+In beta.9, migrations 0011–0013 ran on startup. The continuous worker automatically revisits missing parts of older local analyses when enough new evidence is available. Large archives can generate a backlog. Use **AI queue** to see the reason and pause or resume.
+
+For upgrades to the current release, use the [existing installation procedure above](#upgrading-an-existing-installation-00170018), not the historical beta.9 behavior. Preserve the queue name and models to resume analysis. The optional `quality-repair catalog` command previews flagged jobs. Applying the plan requires a stopped worker and an explicit `--apply`.
 
 ### Continuous Ollama analysis
 
-To check new and updated projects, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. Open **AI queue** to pause after the current project, resume, prioritize a project or profile and retry failed jobs. The panel also shows throughput and estimated time remaining. See [queue controls](docs/configuration.md#continuous-local-analysis) and the [local model comparison](docs/ollama-benchmark.md).
+After a fresh installation or a completed and approved upgrade, to check new and updated projects, configure an installed local model in [config/settings.toml](config/settings.toml) and start `docker compose up -d --build ollama-batch` or `./forgeglimpse ollama-batch catalog --follow`. The optional worker checks for new projects every 15 seconds, including profile search results. It preserves progress, waits for new arrivals and uses only Ollama. Open **AI queue** to pause after the current project, resume, prioritize a project or profile and retry failed jobs. The panel also shows throughput and estimated time remaining. See [queue controls](docs/configuration.md#continuous-local-analysis) and the [local model comparison](docs/ollama-benchmark.md).
 
 ### AI connections
 

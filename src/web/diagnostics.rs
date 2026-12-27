@@ -79,20 +79,21 @@ async fn read(State(a): State<App>) -> Output {
     // other checks only with their enclosing scan (scans share a lock).
     let rows = sqlx::query_as::<_, (String, String, Time, bool, Option<String>)>(
         "SELECT e.source,'periodic',r.started_at,true,left(e.message,512)
-         FROM source_errors e JOIN scan_runs r ON r.id=e.run_id WHERE e.run_id=$1
+         FROM source_errors e JOIN scan_runs r ON r.id=e.run_id WHERE e.run_id=$1 AND e.id>r.attempt_error_floor
          UNION ALL
          SELECT s.source,coalesce(r.scope,'latest'),s.checked_at,s.status<>'ok',left(e.message,512)
          FROM source_status s
          LEFT JOIN LATERAL (
-             SELECT id, CASE WHEN run_key LIKE 'manual-%' OR run_key LIKE 'inspect-%'
+             SELECT id, attempt_error_floor, attempt_started_at, CASE WHEN run_key LIKE 'manual-%' OR run_key LIKE 'inspect-%'
                          THEN 'manual' ELSE 'latest' END AS scope
              FROM scan_runs
              WHERE started_at<=s.checked_at AND (finished_at IS NULL OR finished_at>=s.checked_at)
              AND run_key NOT LIKE 'profile-%'
              ORDER BY started_at DESC,id DESC LIMIT 1
          ) r ON true
-         LEFT JOIN source_errors e ON e.run_id=r.id AND e.source=s.source
+         LEFT JOIN source_errors e ON e.run_id=r.id AND e.source=s.source AND e.id>r.attempt_error_floor
          WHERE (r.id IS NULL OR r.id <> $1 OR $1 IS NULL)
+         AND (r.attempt_started_at IS NULL OR s.checked_at>=r.attempt_started_at)
          AND (s.status<>'ok' OR s.source='github')
          AND ($2::timestamptz IS NULL OR s.checked_at>=$2)",
     )

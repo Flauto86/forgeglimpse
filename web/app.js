@@ -537,12 +537,98 @@ function documentPanel(id,{documents=[],tree}){
   if(!documents.length)result.append(el("p","hint",t("No saved documents yet.","Сохранённых документов пока нет.")));
   return result;
 }
+function categoryBasis(code){
+  const labels={
+    security:t("Serious security signals were found; verification is required.","Обнаружены серьёзные сигналы безопасности, требуется проверка."),
+    incompatible_license:t("A license is on the configured deny list.","Лицензия проекта или зависимости в стоп-листе."),
+    duplicate:t("README similarity and other signals suggest duplication.","Вероятное дублирование README и других признаков."),
+    archived:t("The repository was archived.","Репозиторий был архивирован."),
+    inactive_over_year:t("Over 365 days without observed activity.","Более 365 дней без наблюдаемой активности."),
+    hype:t("Star anomaly; manipulation is not proven.","Аномалия звёзд; накрутка не доказана."),
+    missing_license:t("License was missing.","Лицензия отсутствовала."),
+    launch_failed:t("The recorded sandbox check failed.","Зафиксирована ошибка изолированной проверки."),
+    review_now:t("Score ≥80, recent activity and growth ≥8 points; a license identifier is outside the deny list, terms unverified.","Оценка ≥80, недавние изменения и рост ≥8 баллов; указан идентификатор лицензии вне стоп-листа, условия не проверены."),
+    commercial:t("Score ≥55, market signals and commercial points ≥6; demand is unproven; a license identifier is outside the deny list, terms unverified.","Оценка ≥55, признаки рынка и коммерческий потенциал ≥6 баллов; спрос не доказан; указан идентификатор лицензии вне стоп-листа, условия не проверены."),
+    promising:t("Score ≥65 and observed recent activity; a license identifier is outside the deny list, terms unverified.","Оценка ≥65, наблюдаемая недавняя активность; указан идентификатор лицензии вне стоп-листа, условия не проверены."),
+    utility:t("Score ≥40 and utility ≥6 points; a license identifier is outside the deny list, terms unverified.","Оценка ≥40 и польза ≥6 баллов; указан идентификатор лицензии вне стоп-листа, условия не проверены."),
+    low_health:t("Score ≥20, health below 5 points.","Оценка ≥20, качество ниже 5 баллов."),
+    monitor:t("Score ≥10 or a positive profile priority.","Оценка ≥10 или ненулевой приоритет профиля."),
+    below_threshold:t("Score and profile priority did not reach the monitoring criteria.","Оценка и приоритет профиля не достигли критериев наблюдения.")
+  };
+  return Object.hasOwn(labels,code)?labels[code]:t("Category basis was not saved.","Основание категории не сохранено.");
+}
+
+function scoreExplanation(s){
+  const m=s.metrics||{}, e=s.evidence_details, result=panel(t("Why shown?","Почему показано?"));
+  result.setAttribute("data-score-explanation","");
+  const known=t("Not saved","Не сохранено");
+  const savedDate=value=>date(value)==="—"?known:date(value);
+  const growth=(key,days)=>{
+    const value=m[key];
+    if(!Number.isFinite(value))return t("No comparable data","Нет сопоставимых данных");
+    return t("Measured: ","Измерено: ")+delta(value)+
+      (Number.isFinite(m["span_"+days+"d_seconds"])?t(" · interval "," · интервал ")+num(m["span_"+days+"d_seconds"]/3600)+t(" h"," ч"):"")+
+      (date(m["baseline_"+days+"d"])!=="—"?t(" · baseline "," · база ")+date(m["baseline_"+days+"d"]):"");
+  };
+  result.append(el("p","",el("strong","",categoryName(s.category)||"—")," · ",categoryBasis(s.category_reason)),
+    el("p","hint",date(s.score_as_of)==="—"?t("Calculation date was not saved.","Дата расчёта не сохранена."):
+      t("Calculation date · ","Дата расчёта · ")+date(s.score_as_of)),
+    el("p","hint",t("Primary observation · ","Основное наблюдение · ")+savedDate(s.evidence_as_of??s.fetched_at)),
+    el("h3","",t("Saved star measurements","Сохранённые измерения звёзд")),
+    facts({[t("24 hours","24 часа")]:growth("growth_1d",1),[t("7 days","7 дней")]:growth("growth_7d",7),[t("30 days","30 дней")]:growth("growth_30d",30)}),
+    el("p","hint",t("Missing history does not mean zero growth or abandonment.","Отсутствие истории не означает нулевой рост или заброшенность.")));
+  const points=Object.entries(s.points||{}).filter(([,v])=>Number.isFinite(v));
+  const penalties=Object.entries(s.penalties||{}).filter(([,v])=>Number.isFinite(v));
+  if(points.length)result.append(el("h3","",t("Saved points","Сохранённые баллы")),
+    facts(Object.fromEntries(points.map(([k,v])=>[metrics[k]?.[0]||k,num(v)+(metrics[k]?"/"+metrics[k][1]:"")]))));
+  const penaltyLabels={abandoned:t("Archived or inactive","Архив или неактивность"),missing_license:t("Missing license","Нет лицензии"),
+    incompatible_license:t("Denied license","Лицензия в стоп-листе"),hype:t("Star anomaly","Аномалия звёзд"),
+    duplicate:t("Likely duplicate","Вероятный дубликат"),security:t("Security signals","Сигналы безопасности"),
+    poor_docs:t("Insufficient README","Короткий README"),launch_failed:t("Sandbox check failed","Ошибка изолированной проверки")};
+  result.append(el("h3","",t("Saved penalties","Сохранённые штрафы")),
+    penalties.length?facts(Object.fromEntries(penalties.map(([k,v])=>[penaltyLabels[k]||k,"−"+num(v)]))):
+      el("p","hint",s.penalties&&typeof s.penalties==="object"?t("No recorded penalties","Штрафы не начислены"):known),
+    el("h3","",t("Saved reasons","Сохранённые причины")),bullets(s.reasons),el("p","hint",s.unknowns));
+  result.append(el("h3","",t("Evidence used for this score","Данные, использованные в оценке")));
+  if(typeof s.evidence==="string"&&s.evidence)result.append(el("p","",link(s.evidence,
+    t("Primary source · ","Основной источник · ")+(s.source?srcName(s.source):known))));
+  if(!e||typeof e!=="object"){
+    result.append(el("p","hint",t("Detailed evidence provenance was not saved for this score.","Подробное происхождение данных этой оценки не сохранено.")));
+    return result;
+  }
+  result.append(facts({[t("Batch observed through","Последнее измерение пакета сбора")]:savedDate(e.batch_as_of),
+    [t("Detailed check","Подробная проверка")]:savedDate(e.detail_as_of),
+    [t("README date","Дата README")]:savedDate(e.readme_as_of),
+    [t("Sandbox check","Проверка запуска")]:savedDate(e.sandbox_as_of),
+    [t("Sources recorded in score","Источники, учтённые оценкой")]:Array.isArray(e.sources)?e.sources.map(srcName).join(", ")||known:known,
+    [t("Observed source count","Количество учтённых источников")]:num(e.mentions)}),
+    el("p","hint",t("Available historical source coverage is a lower bound, not a complete archive.","Доступное покрытие источников — нижняя граница, а не полная история.")));
+  if(e.readme_present===false||e.readme_stale===true)result.append(el("p","hint",
+    t("Current README was not established for this score.","Актуальный README для этой оценки не подтверждён.")));
+  if(Array.isArray(e.partial_errors)&&e.partial_errors.length)result.append(el("p","hint",
+    t("Partial data · ","Неполные данные · ")+e.partial_errors.join(", ")));
+  if(e.sandbox_ok===true||e.sandbox_ok===false)result.append(el("p","hint",e.sandbox_ok?
+    t("Recorded sandbox check passed.","Зафиксирован успешный запуск в изоляции."):
+    t("Recorded sandbox check failed.","Зафиксирована ошибка запуска в изоляции.")));
+  for(const [key,title] of [["downloads",t("Package downloads","Загрузки пакета")],["pulls",t("Image pulls","Скачивания образа")]]){
+    const v=e[key];
+    if(!v||!Number.isFinite(v.value))continue;
+    result.append(el("h3","",title),facts({[t("Recorded value","Наблюдённое значение")]:num(v.value),
+      [t("Source","Источник")]:v.source?srcName(v.source):known,
+      [t("Subject","Объект")]:v.subject||known,[t("Observation date","Дата измерения")]:savedDate(v.as_of),
+      [t("Window","Окно")]:v.window||known}));
+    if(typeof v.evidence==="string"&&v.evidence)result.append(el("p","",link(v.evidence,t("Evidence link","Ссылка на данные"))));
+    if(key==="downloads"&&v.window&&v.window!=="all")result.append(el("p","hint",t("Rolling window, not cumulative growth.","Скользящее окно, не накопительный прирост.")));
+  }
+  return result;
+}
+
 async function detail(id,rev){
   main.append(empty(t("Loading project…","Загрузка проекта…")));
   const response=await api("project/"+id);
   if(rev!==revision)return;
   const {project:p,history,analyses,sources:links}=response;
-  const d=p.data,s=p.score,m=s.metrics;
+  const d=p.data,s=p.score,m=s.metrics||{};
   document.title=p.name+" · ForgeGlimpse";
   const back=routeFromDetail();
   const queueLink=link("#queue/"+p.id,[icon("queue"),tabs.queue],"btn");
@@ -565,7 +651,8 @@ async function detail(id,rev){
   }
   if(d.partial_errors?.length)overview.append(el("p","hint",t("Missing data · ","Неполные данные · ")+d.partial_errors.join(", ")));
   if(d.detail_as_of)overview.append(el("p","hint",t("Last detailed check · ","Последняя подробная проверка · ")+date(d.detail_as_of)));
-  const rationale=panel(t("Score breakdown","Почему такая оценка"),bullets(s.reasons),el("p","hint",s.unknowns));
+  if(d.readme_stale===true)overview.append(el("p","hint",t("Saved README excerpt is stale; it does not establish the current revision.","Сохранённый фрагмент README устарел и не подтверждает текущую версию.")));
+  const rationale=scoreExplanation(s);
   const usefulness=panel(t("Novelty assessment","Что нового"),el("p","",s.novelty),s.nearest?el("p","",t("Similar project · ","Похожий проект · "),link(s.nearest.url,s.nearest.name)):null,
     el("h3","",t("Practical use","Практическая польза")),el("p","",s.utility),el("h3","",t("Commercial potential","Коммерческий потенциал")),el("p","",s.commercial),
     el("h3","",t("Risks","Риски")),bullets(s.risks),el("h3","",t("Next checks","Что проверить")),bullets(s.checks));
@@ -573,7 +660,9 @@ async function detail(id,rev){
   const total=x=>x.score?.total??x.score;
   const historyTable=table([t("Date","Дата"),t("Stars","Звёзды"),t("Score","Оценка"),t("Category","Категория"),t("Rationale","Обоснование")],[...history].reverse().map(x=>el("tr","",
     el("td","",date(x.fetched_at)),el("td","",num(x.stars)),el("td","",num(total(x))),
-    el("td","",categoryName(x.score?.category)||"—"),el("td","",x.score?.reasons?el("details","",el("summary","",t("Reasons","Причины")),bullets(x.score.reasons)):"—")
+    el("td","",categoryName(x.score?.category)||"—"),el("td","",x.score?.reasons?el("details","",el("summary","",t("Reasons","Причины")),
+      el("p","hint",categoryBasis(x.score.category_reason)),
+      el("p","hint",date(x.score.score_as_of)==="—"?t("Calculation date was not saved.","Дата расчёта не сохранена."):t("Calculation date · ","Дата расчёта · ")+date(x.score.score_as_of)),bullets(x.score.reasons)):"—")
   )));
   const architecture=architecturePanel(p,rev);
   main.append(...(location.hash.startsWith("#architecture/")?[architecture,overview]:[overview,architecture]),...(response.tree||response.documents?.length?[documentPanel(id,response)]:[]),el("div","grid detail",rationale,usefulness),
@@ -588,7 +677,10 @@ async function detail(id,rev){
     el("summary","",[({utility:t("Use case","Применение"),commercial:t("Demand","Спрос")})[a.task]||a.task,qualityLabel[a.quality],reviewLabel(a.review_reason),a.quality==="insufficient"?null:a.model,date(a.created_at)].filter(Boolean).join(" · ")),
     Object.entries(a.result).map(([k,v])=>el("p","",el("strong","",({inference:a.quality==="screened"||a.quality==="insufficient"?t("Source","Источник"):t("Inference","Вывод"),hypothesis:t("Hypothesis","Гипотеза"),unknown:t("Unknown","Неизвестно"),checks:t("Checks","Проверить")})[k]||k," · "),typeof v==="string"?v:JSON.stringify(v)))
   ))));
-  main.append(panel(t("Sources","Источники"),links.length?links.map(x=>el("p","",link(x.evidence,[srcName(x.source)," · ",date(x.fetched_at)," ↗"]))):link(response.evidence||p.url,t("View source","Перейти к данным"))));
+  main.append(panel(t("Latest saved sources","Последние сохранённые источники"),
+    el("p","hint",t("These observations can be newer than the score; they do not prove they contributed to it.","Эти наблюдения могут быть новее оценки; это не означает, что они использованы в расчёте.")),
+    links.length?links.map(x=>el("p","",link(x.evidence,[srcName(x.source)," · ",date(x.fetched_at)," ↗"]),x.subject?el("span","hint"," · "+x.subject):null)):
+      el("p","hint",t("No saved source rows.","Сохранённых строк источников нет."))));
 }
 let previousTab="projects";
 function routeFromDetail(){return "#"+previousTab}

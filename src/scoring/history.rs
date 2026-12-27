@@ -28,6 +28,63 @@ fn delta(current: &RawProject, previous: Option<&RawProject>, key: &str) -> Opti
     Some(count(&current.data, key)? - count(&previous?.data, key)?)
 }
 
+// Only comparable cumulative measurements describe growth. A merged
+// value without a recorded subject or observation time is unknown.
+fn counter(p: &RawProject, key: &str) -> Option<(String, String, DateTime<Utc>, i64)> {
+    let d = &p.data;
+    let marker = format!("{key}_source");
+    let explicit = text(d, &marker);
+    let source = explicit.unwrap_or(&p.source);
+    let cumulative = match key {
+        "downloads" => source == "crates" && text(d, "download_window").is_none_or(|w| w == "all"),
+        "pulls" => source == "dockerhub",
+        _ => false,
+    };
+    if !cumulative {
+        return None;
+    }
+    let (subject, at) = if explicit.is_some() {
+        (
+            text(d, &format!("{key}_subject"))?.to_owned(),
+            timestamp(d, &format!("{key}_as_of"))?,
+        )
+    } else {
+        (
+            text(d, "package_url").unwrap_or(&p.name).to_owned(),
+            p.fetched_at,
+        )
+    };
+    let cutoff = timestamp(d, "batch_as_of").unwrap_or(p.fetched_at);
+    if subject.is_empty() || at > cutoff {
+        return None;
+    }
+    Some((source.to_owned(), subject, at, count(d, key)?))
+}
+
+fn counter_delta(
+    now: &RawProject,
+    previous: Option<&RawProject>,
+    key: &str,
+    days: i64,
+) -> Option<(i64, i64)> {
+    let (source, subject, at, value) = counter(now, key)?;
+    let (old_source, old_subject, old_at, old_value) = counter(previous?, key)?;
+    let span = (at - old_at).num_seconds();
+    let seconds = days * 86_400;
+    let tolerance = match days {
+        1 => 6,
+        30 => 72,
+        _ => 24,
+    } * 3600;
+    if source != old_source
+        || subject != old_subject
+        || !(seconds - 900..=seconds + tolerance).contains(&span)
+    {
+        return None;
+    }
+    Some((value - old_value, span))
+}
+
 fn ratio(numerator: Option<i64>, denominator: Option<i64>) -> Option<f64> {
     Some(numerator? as f64 / denominator.filter(|v| *v > 0)? as f64)
 }
@@ -126,7 +183,18 @@ pub(super) fn metrics(now: &RawProject, history: &[RawProject]) -> Value {
             "mentions",
         ] {
             let key = if k == "stars" { "growth" } else { k };
-            result[format!("{key}_{days}d")] = json!(delta(now, b, k));
+            if matches!(k, "downloads" | "pulls") {
+                // Choose the nearest compatible measurement by its own time.
+                let change = history
+                    .iter()
+                    .filter(|p| p.fetched_at < now.fetched_at)
+                    .filter_map(|p| counter_delta(now, Some(p), k, days))
+                    .min_by_key(|(_, span)| (span - days * 86_400).unsigned_abs());
+                result[format!("{key}_{days}d")] = json!(change.map(|(value, _)| value));
+                result[format!("{key}_span_{days}d_seconds")] = json!(change.map(|(_, span)| span));
+            } else {
+                result[format!("{key}_{days}d")] = json!(delta(now, b, k));
+            }
         }
     }
     result

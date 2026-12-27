@@ -80,7 +80,11 @@ async fn snapshot(db: &mut PgConnection, name: &str) -> Result<Snapshot> {
 fn throughput(durations: &[f64]) -> Option<f64> {
     let seconds = durations.iter().map(|d| d.abs()).sum::<f64>();
     let done = durations.iter().filter(|d| **d > 0.0).count();
-    (done > 0 && seconds.is_finite()).then(|| done as f64 * 3600.0 / seconds)
+    if done > 0 && seconds.is_finite() {
+        Some(done as f64 * 3600.0 / seconds)
+    } else {
+        None
+    }
 }
 
 async fn status(State(a): State<App>) -> Output {
