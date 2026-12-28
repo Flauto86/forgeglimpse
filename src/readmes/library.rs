@@ -115,6 +115,7 @@ struct Task {
     failures: i32,
     blob: Option<String>,
     etag: Option<String>,
+    revision: Option<String>,
 }
 impl Task {
     fn endpoint(&self) -> Option<Url> {
@@ -463,8 +464,14 @@ fn analyze(v: &Value, more: bool, rules: &PathSignals, deep: bool) -> Option<Tre
             docs <= 8
         }
     });
+    // The selected manifest is part of the immutable inventory, not reconstructed
+    // from mutable jobs or whichever archived versions happen to be latest.
+    let selected_files: Vec<_> = files
+        .iter()
+        .map(|f| json!({"path":f.path,"blob":f.sha,"kind":f.kind}))
+        .collect();
     let summary = json!({"files":seen,"paths":paths,"paths_limited":seen>paths.len(),"signals":counts,"examples":examples,
-          "incomplete":more || v["truncated"]==true, "skipped":skipped,"candidates":candidates,"selected":files.len(),"tree":v["sha"]});
+          "incomplete":more || v["truncated"]==true, "skipped":skipped,"candidates":candidates,"selected":files.len(),"tree":v["sha"],"selected_files":selected_files});
     Some(Tree { summary, files })
 }
 
@@ -669,12 +676,17 @@ async fn schedule(tx: &mut PgConnection, t: &Task, tree: &Tree) -> Result<()> {
                 continue;
             }
         }
-        sqlx::query("INSERT INTO library_jobs(project_id,path,site,kind,priority,blob)
-            VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(project_id,path) DO UPDATE SET blob=excluded.blob,priority=excluded.priority,
-              due=now(),state='pending',failures=0,etag=NULL
-            WHERE library_jobs.blob IS DISTINCT FROM excluded.blob OR library_jobs.state IN ('error','not_selected','changed')")
-            .bind(t.project_id).bind(&f.path).bind(site).bind(f.kind).bind(t.priority).bind(&f.sha).execute(&mut *tx).await?;
+        let revision = tree.summary["tree"]
+            .as_str()
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        sqlx::query("INSERT INTO library_jobs(project_id,path,site,kind,priority,blob,revision)
+            VALUES ($1,$2,$3,$4,$5,$6,$7)
+            ON CONFLICT(project_id,path) DO UPDATE SET blob=excluded.blob,priority=excluded.priority,revision=excluded.revision,
+              due=CASE WHEN library_jobs.blob IS NOT DISTINCT FROM excluded.blob AND library_jobs.state='ready' THEN library_jobs.due ELSE now() END,
+              state=CASE WHEN library_jobs.blob IS NOT DISTINCT FROM excluded.blob AND library_jobs.state='ready' THEN 'ready' ELSE 'pending' END,
+              failures=0,etag=NULL
+            WHERE library_jobs.blob IS DISTINCT FROM excluded.blob OR library_jobs.revision IS DISTINCT FROM excluded.revision OR library_jobs.state IN ('error','not_selected','changed')")
+            .bind(t.project_id).bind(&f.path).bind(site).bind(f.kind).bind(t.priority).bind(&f.sha).bind(revision).execute(&mut *tx).await?;
     }
     Ok(())
 }
@@ -695,7 +707,8 @@ async fn finish(db: &PgPool, t: &Task, out: Response) -> Result<Duration> {
         failures=CASE WHEN $3='error' THEN failures+1 ELSE 0 END,
         due=CASE WHEN $5 THEN clock_timestamp()+make_interval(secs=>$6) END,
         etag=CASE WHEN $7::jsonb IS NOT NULL THEN $8 ELSE etag END,inventory=coalesce($7,inventory)
-        WHERE project_id=$1 AND path=$2 AND blob IS NOT DISTINCT FROM $9 AND due IS NOT NULL",
+        WHERE project_id=$1 AND path=$2 AND blob IS NOT DISTINCT FROM $9
+          AND revision IS NOT DISTINCT FROM $10 AND architecture_requested=$11 AND due IS NOT NULL",
     )
     .bind(t.project_id)
     .bind(&t.path)
@@ -710,6 +723,8 @@ async fn finish(db: &PgPool, t: &Task, out: Response) -> Result<Duration> {
     .bind(out.tree.as_ref().map(|v| &v.summary))
     .bind(&out.etag)
     .bind(&t.blob)
+    .bind(&t.revision)
+    .bind(t.architecture_requested)
     .execute(&mut *tx)
     .await?;
     if changed.rows_affected() > 0 {
@@ -744,7 +759,7 @@ pub(super) async fn step(
     // The same lease is used by readmes and the supplementary worker. Don't
     // spend GitLab's limited budget on secondary docs ahead of pending READMEs.
     let next = sqlx::query_as::<_, Task>(
-        "SELECT j.project_id,j.site,j.path,j.kind,j.priority,j.failures,j.blob,j.etag,p.canonical,j.architecture_requested
+        "SELECT j.project_id,j.site,j.path,j.kind,j.priority,j.failures,j.blob,j.etag,p.canonical,j.architecture_requested,j.revision
         FROM readme_hosts h JOIN library_jobs j USING(site) JOIN projects p ON p.id=j.project_id
         WHERE h.site=$1 AND h.available_at<=now() AND j.due<=now()
         AND ($1<>'api.github.com' OR (SELECT count(*) FROM library_jobs recent
@@ -794,6 +809,7 @@ mod tests {
             failures: 0,
             etag: None,
             blob: None,
+            revision: None,
         }
     }
     #[test]
@@ -953,6 +969,41 @@ mod tests {
         }
         Ok(())
     }
+    #[sqlx::test]
+    async fn stale_tree_completion_cannot_replace_new_generation(db: PgPool) -> Result<()> {
+        super::super::tests::seed(&db, "https://github.com/owner/repo").await?;
+        enqueue_library(&db).await?;
+        sqlx::query("UPDATE library_jobs SET revision='old',due=now() WHERE path=''")
+            .execute(&db)
+            .await?;
+        // The old Task was claimed before a replacement became pending.
+        let mut t = task();
+        t.revision = Some("old".into());
+        let newer = json!({"tree":"b".repeat(40),"paths":["docs/new.md"]});
+        sqlx::query("UPDATE library_jobs SET revision='new',due=now(),inventory=$1,state='pending' WHERE path=''")
+            .bind(&newer).execute(&db).await?;
+        let mut old = Response::new("ready");
+        old.tree = analyze(
+            &json!({"sha":"a".repeat(40),"tree":[{"type":"blob","sha":"a".repeat(40),"path":"docs/old.md"}]}),
+            false,
+            &PathSignals::new(),
+            false,
+        );
+        finish(&db, &t, old).await?;
+        let got: (Value, String, bool) = sqlx::query_as(
+            "SELECT inventory,state,due IS NOT NULL FROM library_jobs WHERE path=''",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(got, (newer, "pending".into(), true));
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM library_jobs WHERE path='docs/old.md'")
+                .fetch_one(&db)
+                .await?;
+        assert_eq!(n, 0);
+        Ok(())
+    }
+
     #[sqlx::test]
     async fn rate_limit_and_tree_only_progress(db: PgPool) -> Result<()> {
         super::super::tests::seed(&db, "https://github.com/owner/repo").await?;
