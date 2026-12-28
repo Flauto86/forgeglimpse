@@ -1,6 +1,11 @@
 //! Daily local picks. Read-only previews never consume a slot in the history.
 #[cfg(test)]
 mod e01;
+#[cfg(test)]
+mod e03;
+#[cfg(test)]
+mod e03_compare;
+mod quality;
 use super::{App, Error, MISSING, Output};
 use axum::{
     Json, Router,
@@ -75,6 +80,7 @@ async fn rate(State(a): State<App>, Json(r): Json<Rating>) -> Output {
 // A project competes in just its highest priority matching profile. Bring
 // forward unseen projects before recycling the oldest picks in a small pool.
 // Give different profiles a turn within each group, then prefer high scores.
+#[cfg(test)]
 async fn picks(db: &mut PgConnection, day: NaiveDate, scope: &str) -> sqlx::Result<Vec<i64>> {
     sqlx::query_scalar(
         "WITH candidates AS (
@@ -125,16 +131,35 @@ async fn read(State(a): State<App>, Query(f): Query<Filter>) -> Output {
     feed(a, f, false).await
 }
 
-async fn feed(a: App, f: Filter, save: bool) -> Output {
-    feed_at(a, f, save, None).await
+#[derive(Clone, Copy)]
+enum Policy {
+    #[cfg(test)]
+    FrozenE01,
+    QualityE03,
 }
 
-// Internal clock seam: the public routes always use the database clock.
+async fn feed(a: App, f: Filter, save: bool) -> Output {
+    feed_at_policy(a, f, save, None, Policy::QualityE03).await
+}
+
+// Explicit frozen control for the unchanged E01 acceptance test.
+#[cfg(test)]
 async fn feed_at(
     a: App,
     f: Filter,
     save: bool,
     at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Output {
+    feed_at_policy(a, f, save, at, Policy::FrozenE01).await
+}
+
+// Shared transaction, persistence, and card path for both policies.
+async fn feed_at_policy(
+    a: App,
+    f: Filter,
+    save: bool,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+    policy: Policy,
 ) -> Output {
     if !f.mark.is_empty() && ((!known(&f.mark) && f.mark != "history") || f.day.is_some()) {
         return Err(Error(StatusCode::BAD_REQUEST, "Invalid view"));
@@ -183,7 +208,11 @@ async fn feed_at(
             "SELECT project_id FROM recommendation_days WHERE scope=$1 AND day=$2 ORDER BY position")
             .bind(&f.profile).bind(day).fetch_all(&mut *tx).await?
     } else {
-        let ids = picks(&mut tx, today, &f.profile).await?;
+        let ids = match policy {
+            #[cfg(test)]
+            Policy::FrozenE01 => picks(&mut tx, today, &f.profile).await?,
+            Policy::QualityE03 => quality::picks(&mut tx, today, &f.profile, &profiles).await?,
+        };
         if save {
             let old: Vec<i64> = sqlx::query_scalar(
                 "SELECT project_id FROM recommendation_days WHERE scope=$1 AND day=$2 ORDER BY position")

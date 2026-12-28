@@ -40,8 +40,8 @@ async function recommendView(rev) {
     const days=select([["",t("Select a date","Выберите дату")],...data.days.map(d=>[d,dayLabel(d)])],f.day);
     days.disabled=!data.days.length;
     days.onchange=()=>{f.day=days.value;f.mark="";f.page=0;render()};
-    const hint=t("Each day we pick up to ten profile matches. Unseen projects come first. We alternate profiles, using their priority and project scores.",
-      "До десяти находок в день по московскому времени. Сначала показываем новые для вас проекты. Чередуем профили и учитываем их приоритет и баллы проектов.");
+    const hint=t("Each day we pick up to ten profile matches. Unseen projects come first. We alternate profiles, favor current profile evidence, practical utility and novelty, then scores. We avoid documented family repeats when alternatives are available. Missing evidence is not proof of irrelevance.",
+      "До десяти находок в день по московскому времени. Сначала показываем новые для вас проекты. Чередуем профили, учитываем текущие подтверждения совпадения, практическую пользу, новизну и баллы. По возможности избегаем повторов подтверждённых семейств. Недостаток данных не доказывает нерелевантность.");
     const note=t("A rating keeps the project out of future picks across all profiles until you remove it. Saved lists show current reports.",
       "Отмеченные проекты останутся в сохранённых списках. Пока отметка действует, в новые подборки они не попадут ни по одному профилю. Разборы обновляются и в архиве.");
     controls.replaceChildren(el("div","rec-selects",chooseProfile(),
