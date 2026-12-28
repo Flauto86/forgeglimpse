@@ -3,7 +3,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 #[sqlx::test]
-async fn architecture_uses_latest_saved_sources_without_cross_project_leaks(
+async fn architecture_labels_legacy_sources_without_cross_project_leaks(
     db: PgPool,
 ) -> anyhow::Result<()> {
     sqlx::query(
@@ -30,14 +30,21 @@ async fn architecture_uses_latest_saved_sources_without_cross_project_leaks(
         .json()
         .await?;
     assert_eq!(result["github"], true);
-    assert_eq!(result["total"], 1);
-    assert_eq!(result["reviewed"], 1);
-    assert_eq!(result["edges"][0][1], "app/db.py");
-    assert_eq!(result["edges"][1][1], "Flask");
+    // The pre-revision legacy archive remains readable but cannot establish
+    // current architecture evidence or a coherent graph.
+    assert_eq!(result["total"], 0);
+    assert_eq!(result["reviewed"], 0);
+    assert_eq!(result["revision"], Value::Null);
+    assert_eq!(result["unverified_archive"], 2);
+    assert_eq!(result["coverage_complete"], false);
+    assert!(result["edges"].as_array().unwrap().is_empty());
     assert!(!result.to_string().contains("FastAPI"));
     assert!(!result.to_string().contains("Redis"));
     assert!(!result.to_string().contains("import flask"));
-    let doc = &result["edges"][0][3]["doc"];
+    let doc: i64 =
+        sqlx::query_scalar("SELECT id FROM project_documents WHERE project_id=1 AND digest='new'")
+            .fetch_one(&db)
+            .await?;
     let source: Value = reqwest::get(format!("{url}/project/1/documents/{doc}"))
         .await?
         .error_for_status()?

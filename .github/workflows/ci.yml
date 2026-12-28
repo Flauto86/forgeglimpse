@@ -30,6 +30,8 @@ jobs:
         run: |
           cargo fmt --all --check
           for script in web/*.js; do node --check "$script"; done
+      - name: Test architecture coverage UI
+        run: node --test tests/ui/architecture-coverage.cjs
       - name: Check Rust
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Test against an isolated database

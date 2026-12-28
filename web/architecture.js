@@ -30,7 +30,7 @@ function architecturePanel(p,rev) {
     depends_on:t("Startup dependency","Зависимость запуска"),read:t("SQL read","Чтение SQL"),write:t("SQL change","Изменение SQL")
   };
   function evidence(ref) {
-    const caption=[origins[ref.source],ref.path+(ref.line?":"+ref.line:"")].filter(Boolean).join(" · ");
+    const caption=[origins[ref.source],ref.path+(ref.line?":"+ref.line:""),ref.revision?t("Tree ","Дерево ")+ref.revision.slice(0,12):null,ref.blob?t("Blob ","Blob ")+ref.blob.slice(0,12):null].filter(Boolean).join(" · ");
     if(!ref.doc)return el("span","hint",caption);
     const preview=el("div","hint");
     const item=el("details","arch-ref",el("summary","",caption),preview);
@@ -84,7 +84,7 @@ function architecturePanel(p,rev) {
   }
 
   function render(data) {
-    const statusLine=el("span","hint",t("Collection jobs pending · ","Заданий на сбор · ")+num(data.pending));
+    const statusLine=el("span","hint",t("Collection jobs pending · ","Заданий на сбор · ")+num(data.pending_jobs??data.pending));
     statusLine.setAttribute("role","status");
     const collect=button(t("Collect architecture files","Собрать файлы для разбора"),async()=>{
       collect.disabled=true;
@@ -100,14 +100,24 @@ function architecturePanel(p,rev) {
       }
     });
     const controls=el("div","flex",data.github?collect:null,button(t("Refresh analysis","Обновить разбор"),load),statusLine);
-    const summary=el("div","flex",badge(t("Saved files reviewed · ","Разобрано файлов · ")+num(data.reviewed)+" / "+num(data.total),"info"),
+    const summary=el("div","flex",badge(t("Verified selected files · ","Проверено выбранных файлов · ")+num(data.reviewed)+" / "+num(data.total),"info"),
       badge(t("Source · ","Исходники · ")+num(data.code)),badge(t("Manifests · ","Манифесты · ")+num(data.manifests)),
       badge(t("Known paths · ","Путей · ")+num(data.paths)),data.partial?badge(t("Excerpts · ","Фрагменты · ")+num(data.partial),"warn"):null);
-    content.replaceChildren(summary,el("p","hint",t(
-      "Static review of saved versions, which may come from different commits. No code was run. Missing evidence does not rule out a feature.",
-      "Статический разбор сохранённых версий. Они могут относиться к разным коммитам. Код не запускался. Отсутствие свидетельств не исключает функцию.")),
-      controls);
+    const coverage=el("div","flex",
+      badge(t("Unavailable · ","Недоступно · ")+num(data.unavailable??0),"warn"),
+      badge(t("Pending · ","Ожидают · ")+num(data.pending??0)),
+      badge(t("Changed · ","Изменено · ")+num(data.changed??0),"warn"),
+      badge(t("Unknown · ","Не подтверждено · ")+num(data.unknown??0)),
+      badge(t("Not selected · ","Вне выборки · ")+num(data.excluded??0)),
+      badge(t("Historical / outside selection · ","Исторические / вне выборки · ")+num(data.historical??0)),
+      badge(t("Unverified archive · ","Непроверенный архив · ")+num(data.unverified_archive??0)));
+    content.replaceChildren(summary,coverage,el("p","hint",data.revision?t("Saved tree snapshot: ","Снимок сохранённого дерева: ")+data.revision:t("No verified tree snapshot.","Нет подтверждённого снимка дерева.")),
+      el("p","hint",t(
+      "Verified blobs belong to this saved tree, not necessarily the latest HEAD. No code was run. Missing evidence does not rule out a feature.",
+      "Проверенные blob принадлежат этому сохранённому дереву, не обязательно последнему HEAD. Код не запускался. Отсутствие свидетельств не исключает функцию.")),controls);
     const limits=[];
+    if(!data.coverage_complete)limits.push(t("Coverage is incomplete.","Покрытие неполное."));
+    if(data.tree_pending||data.tree_state&&data.tree_state!=="ready")limits.push(t("Tree refresh pending or unsuccessful; showing a saved snapshot if available.","Обновление дерева ожидается или не завершилось успешно; показан сохранённый снимок, если он есть."));
     if(!data.tree_complete)limits.push(t("File index missing or incomplete.","Индекс файлов отсутствует или неполный."));
     if(data.total>data.reviewed||data.partial||data.limited)limits.push(t("Some material or connections were omitted due to review limits.","Из-за ограничений выборки часть материалов или связей пропущена."));
     if(!data.code)limits.push(t("No source code was analyzed. Behaviour is unverified.","Исходный код не разобран. Поведение не проверено."));
@@ -131,6 +141,11 @@ function architecturePanel(p,rev) {
         section.append(el("div","arch-signal",el("strong","",name),item.proof.map(evidence)));
       }
       grid.append(section);
+    }
+    if(data.unverified_signals?.length) {
+      const hints=el("section","box",el("h3","",t("Unverified metadata and path hints","Непроверенные метаданные и подсказки по путям")));
+      for(const item of data.unverified_signals)hints.append(el("p","hint",names[item.name]||item.name," · ",layers[item.layer]||item.layer));
+      content.append(hints);
     }
     if(grid.childElementCount)content.append(el("section","box",el("h3","",t("Likely layers and supporting evidence","Возможные слои и основания")),
       el("p","hint",t("Paths suggest roles. Expand a file and line number to inspect the saved text.","Имена файлов подсказывают роли. Нажмите на путь с номером строки, чтобы открыть фрагмент.")),grid));
