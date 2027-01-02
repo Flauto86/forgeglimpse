@@ -499,7 +499,9 @@ async fn persist(
         .collect();
     selected.sort_by(|a, b| b.cmp(a));
     let mut chosen = HashSet::new();
-    let routes = if targeted {
+    // An external reviewer can own analysis without changing saved provider choices.
+    let external = std::env::var("FORGEGLIMPSE_EXTERNAL_REVIEW").as_deref() == Ok("1");
+    let routes = if targeted || external {
         None
     } else {
         match crate::llm::vault::load(db).await {

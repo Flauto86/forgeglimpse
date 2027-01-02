@@ -47,6 +47,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let c = config.effective(&db).await?;
+    if cmd == "review-ru" {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        return forgeglimpse::llm::overview::run(&db, &c.llm, &args).await;
+    }
     if cmd == "quality-repair" {
         let mut args = std::env::args().skip(2);
         let name = args

@@ -5,6 +5,7 @@ mod e01;
 mod e03;
 #[cfg(test)]
 mod e03_compare;
+mod feedback;
 mod quality;
 use super::{App, Error, MISSING, Output};
 use axum::{
@@ -241,6 +242,8 @@ async fn feed_at_policy(
     let page = (f.page as usize).min(total.saturating_sub(1) / 10);
     ids.truncate((page + 1) * 10);
     let mut projects = cards(&mut tx, &ids[page * 10..]).await?;
+    super::catalog::previews(&mut *tx, &mut projects).await?;
+    let feedback = feedback::Feedback::load(&mut tx).await?;
     for p in &mut projects {
         let mut raw =
             crate::model::RawProject::new("local", p["name"].as_str().unwrap_or_default(), "", "");
@@ -248,6 +251,16 @@ async fn feed_at_policy(
             .as_object_mut()
             .and_then(|row| row.remove("match_data"))
             .unwrap_or_default();
+        for id in p["matches"].as_array().cloned().unwrap_or_default() {
+            if let Some(id) = id.as_str()
+                && (f.profile.is_empty() || f.profile == id)
+            {
+                let value = feedback.adjustment(id, &raw.data);
+                if value != 0 {
+                    p["topic_signal"][id] = json!(value);
+                }
+            }
+        }
         for profile in &profiles {
             if profile.rules.is_empty()
                 && p["matches"].as_array().is_some_and(|ids| {

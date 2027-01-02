@@ -42,8 +42,8 @@ async function recommendView(rev) {
     days.onchange=()=>{f.day=days.value;f.mark="";f.page=0;render()};
     const hint=t("Each day we pick up to ten profile matches. Unseen projects come first. We alternate profiles, favor current profile evidence, practical utility and novelty, then scores. We avoid documented family repeats when alternatives are available. Missing evidence is not proof of irrelevance.",
       "До десяти находок в день по московскому времени. Сначала показываем новые для вас проекты. Чередуем профили, учитываем текущие подтверждения совпадения, практическую пользу, новизну и баллы. По возможности избегаем повторов подтверждённых семейств. Недостаток данных не доказывает нерелевантность.");
-    const note=t("A rating keeps the project out of future picks across all profiles until you remove it. Saved lists show current reports.",
-      "Отмеченные проекты останутся в сохранённых списках. Пока отметка действует, в новые подборки они не попадут ни по одному профилю. Разборы обновляются и в архиве.");
+    const note=t("A rating keeps the project out of future picks across all profiles until you remove it. Within a profile, shared topics from Interested and Already using raise the ranking by up to 3 points, Not a fit lowers it by up to 3. Review later is neutral. Saved lists keep their order.",
+      "Отмеченные проекты останутся в сохранённых списках. Пока отметка действует, в новые подборки они не попадут ни по одному профилю. Внутри профиля общие темы с отметками «Интересно» и «Уже использую» повышают оценку при отборе до 3 баллов, «Не подходит» снижает до 3. «Изучить позже» не влияет на темы. Порядок в архиве сохраняется.");
     controls.replaceChildren(el("div","rec-selects",chooseProfile(),
       el("label","",t("Past picks","Архив подборок"),days),
       el("details","",el("summary","",t("How it works","Как устроен отбор")),el("p","hint",hint),el("p","hint",note))),
@@ -127,10 +127,11 @@ async function recommendView(rev) {
       profiles.length>1?el("p","hint",profiles.join(" · ")):null,
       link("#project/"+p.id,t("Open project","Открыть карточку")));
     function review(key,caption) {
-      const answer=p.answers?.[key];
+      const overview=key==="utility"&&language==="ru"&&p.overview_ru;
+      const answer=overview?null:p.answers?.[key];
       const commercial=key==="commercial";
-      const body=answer?.hypothesis||(commercial?p.score.commercial:p.description);
-      const note=answer?.version==="catalog/2-insufficient"?t("Not enough data","Недостаточно данных"):
+      const body=overview||answer?.hypothesis||(commercial?p.score.commercial:p.description);
+      const note=overview?"Вывод модели по текущим данным · не проверено запуском":answer?.version==="catalog/2-insufficient"?t("Not enough data","Недостаточно данных"):
         answer?t("Ollama hypothesis","Гипотеза Ollama"):commercial?t("Scoring report","Оценка по признакам"):t("Source description","Описание источника");
       return el("div","rec-review",
         el("h3","",caption,commercial&&p.score.commercial_points!=null?badge(num(p.score.commercial_points)+" / 10"):null),
@@ -140,6 +141,7 @@ async function recommendView(rev) {
     }
     article.append(el("div","row rec-top",names,score(p)),meta,
       el("div","rec-why",el("strong","",t("Profile match","Совпадение с профилем"))," · ",why||t("No current matches","Сейчас совпадений нет")),
+      ...Object.entries(p.topic_signal||{}).map(([id,n])=>el("div","hint",t("Current topic adjustment · ","Сейчас по вашим отметкам · ")+profileName(id)+" · "+(n>0?"+":"")+n)),
       el("div","rec-reviews",review("utility",t("Use case","Применение")),review("commercial",t("Commercial potential","Коммерческий потенциал"))),
       report,group);
     if(history.length)article.append(el("details","rec-history",el("summary","",historyTitle+" · "+date(history[0].at)),

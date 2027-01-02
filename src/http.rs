@@ -9,12 +9,16 @@ use tokio::{
 
 const MAX: usize = 4 * 1024 * 1024;
 type Cache = HashMap<String, (Instant, String, HeaderMap)>;
+struct HostSlot {
+    next: Instant,
+    blocked_until: Instant,
+}
 #[derive(Clone)]
 pub struct Http {
     client: Client,
     activity: Option<Arc<Mutex<GitHubQuota>>>,
     cache: Arc<Mutex<Cache>>,
-    next: Arc<Mutex<HashMap<String, Instant>>>,
+    next: Arc<Mutex<HashMap<String, HostSlot>>>,
 }
 /// Per-sample budget for the low priority GitHub collector. The normal
 /// scanner can still use its reserved core requests.
@@ -117,19 +121,25 @@ impl Http {
             }
             let at = {
                 let mut next = self.next.lock().await;
-                let at = next
-                    .get(key)
-                    .copied()
-                    .unwrap_or_else(Instant::now)
-                    .max(Instant::now());
+                let now = Instant::now();
+                let slot = next.entry(key.into()).or_insert(HostSlot {
+                    next: now,
+                    blocked_until: now,
+                });
+                let at = slot.next.max(now);
                 ensure!(
                     at <= Instant::now() + Duration::from_secs(15),
                     "{host} temporarily rate limited"
                 );
-                next.insert(key.into(), at + Duration::from_millis(delay));
+                slot.next = at + Duration::from_millis(delay);
                 at
             };
             sleep_until(at).await;
+            // Another request may have received a cooldown after we took a slot.
+            ensure!(
+                self.next.lock().await[key].blocked_until <= Instant::now(),
+                "{host} temporarily rate limited"
+            );
             let mut req = if let Some(b) = body {
                 self.client.post(url.clone()).json(b)
             } else {
@@ -148,23 +158,31 @@ impl Http {
                             .observe(status.as_u16(), &h, chrono::Utc::now().timestamp());
                     }
                     let exhausted = h.get("x-ratelimit-remaining").is_some_and(|x| x == "0");
-                    let wait = h
-                        .get("retry-after")
-                        .and_then(|s| s.to_str().ok()?.parse::<u64>().ok());
-                    if exhausted || wait.is_some() {
+                    let throttled = status.as_u16() == 429;
+                    let now = chrono::Utc::now().timestamp();
+                    let wait = h.get("retry-after").and_then(|s| {
+                        let value = s.to_str().ok()?;
+                        value.parse::<u64>().ok().or_else(|| {
+                            let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+                            u64::try_from(date.timestamp().saturating_sub(now)).ok()
+                        })
+                    });
+                    if throttled || exhausted || wait.is_some() {
                         let reset = h
                             .get("x-ratelimit-reset")
                             .and_then(|v| v.to_str().ok()?.parse::<i64>().ok())
-                            .map(|t| {
-                                t.saturating_sub(chrono::Utc::now().timestamp()).max(1) as u64
-                            });
-                        let until = Instant::now()
-                            + Duration::from_secs(wait.or(reset).unwrap_or(60).min(86400));
-                        self.next
-                            .lock()
-                            .await
-                            .entry(key.to_string())
-                            .and_modify(|v| *v = (*v).max(until));
+                            .and_then(|t| u64::try_from(t.saturating_sub(now)).ok());
+                        let seconds = wait
+                            .into_iter()
+                            .chain(reset.filter(|_| throttled || exhausted))
+                            .max()
+                            .filter(|&n| n > 0 || !throttled)
+                            .unwrap_or(if throttled { 300 } else { 60 });
+                        let until = Instant::now() + Duration::from_secs(seconds.min(86400));
+                        if let Some(slot) = self.next.lock().await.get_mut(key) {
+                            slot.next = slot.next.max(until);
+                            slot.blocked_until = slot.blocked_until.max(until);
+                        }
                     }
                     if status.is_success() {
                         ensure!(
@@ -187,11 +205,7 @@ impl Http {
                         }
                         return Ok((text, h));
                     }
-                    if self.activity.is_some()
-                        || n == 2
-                        || exhausted
-                        || !(status.is_server_error() || status.as_u16() == 429)
-                    {
+                    if self.activity.is_some() || n == 2 || exhausted || !status.is_server_error() {
                         bail!("{host} HTTP {status}")
                     }
                 }
@@ -220,6 +234,38 @@ impl Http {
 mod tests {
     use super::*;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    #[tokio::test]
+    async fn throttled_host_does_not_receive_immediate_retries() -> Result<()> {
+        for header in [None, Some("Wed, 31 Dec 2098 12:00:00 GMT"), Some("120")] {
+            let m = MockServer::start().await;
+            let mut response = ResponseTemplate::new(429);
+            if let Some(value) = header {
+                response = response.insert_header("retry-after", value);
+            }
+            Mock::given(method("GET"))
+                .respond_with(response)
+                .mount(&m)
+                .await;
+            let client = Http::new()?;
+            let error = client.text(&m.uri()).await.unwrap_err();
+            assert!(error.to_string().contains("HTTP 429"));
+            let other = format!("{}/other", m.uri());
+            assert!(client.clone().text(&other).await.is_err());
+            assert_eq!(m.received_requests().await.unwrap().len(), 1, "{header:?}");
+            let remaining = client.next.lock().await["127.0.0.1"]
+                .blocked_until
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            let expected = match header {
+                None => 300,
+                Some("120") => 120,
+                _ => 86400,
+            };
+            assert!((expected - 5..=expected).contains(&remaining));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retry_cache() -> Result<()> {
         let m = MockServer::start().await;

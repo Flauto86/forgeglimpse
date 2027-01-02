@@ -1,5 +1,6 @@
 //! E03 independent synthetic regression: post-scoring evidence and judgements
 //! are separate. No production data, no network, no manual labels in projects.
+mod feedback;
 use super::*;
 use anyhow::{Result, anyhow, ensure};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
@@ -241,6 +242,36 @@ async fn selected(
         .iter()
         .map(|p| p["id"].as_i64().ok_or_else(|| anyhow!("id")))
         .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn saved_day_survives_profile_rematch(db: sqlx::PgPool) -> Result<()> {
+    let app = seed(&db).await?;
+    let at = "2026-01-14T12:00:00Z".parse::<chrono::DateTime<chrono::Utc>>()?;
+    let policy = Policy::QualityE03;
+    let first = selected(&app, policy, true, at, None).await?;
+    assert_eq!(first.len(), 10);
+    sqlx::query("UPDATE projects SET matches=ARRAY[]::text[] WHERE id=$1")
+        .bind(first[0])
+        .execute(&db)
+        .await?;
+    assert_eq!(selected(&app, policy, false, at, None).await?, first);
+    assert_eq!(selected(&app, policy, true, at, None).await?, first);
+    let next = at + chrono::Duration::days(1);
+    let later = selected(&app, policy, true, next, None).await?;
+    assert!(!later.contains(&first[0]));
+    assert_eq!(
+        selected(&app, policy, false, next, Some(at.date_naive())).await?,
+        first
+    );
+    // A saved position must not override a newly discovered safety exclusion.
+    sqlx::query("UPDATE projects SET score=score || jsonb_build_object('category','небезопасный') WHERE id=$1")
+        .bind(later[0])
+        .execute(&db)
+        .await?;
+    let safe = selected(&app, policy, true, next, None).await?;
+    assert!(!safe.contains(&later[0]));
+    Ok(())
 }
 
 #[sqlx::test(migrations = "./migrations")]

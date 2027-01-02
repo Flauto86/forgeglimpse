@@ -21,7 +21,7 @@ async function api(path,payload){
  calls.push([path,payload]);
  if(path==="recommend"&&payload){ratings=[{id:payload.project_id,mark:payload.mark,at:"2026-01-14"}];return {ok:true,project_id:payload.project_id,mark:payload.mark}}
  if(path!=="recommend/day"&&!path.startsWith("recommend?"))throw Error("unexpected API "+path);
- const projects=ids.map(id=>({id,name:names[id],url:"https://example.invalid/"+id,matches:["backup"],source:"github",seen:"2026-01-14",description:"Backup tool",score:{total:80,category:"наблюдать",growth:1},terms:{backup:"backup"},signals:{quickstart:true},history:ratings.filter(r=>r.id===id)}));
+ const projects=ids.map(id=>({id,name:names[id],url:"https://example.invalid/"+id,matches:["backup"],source:"github",seen:"2026-01-14",description:"Backup tool",overview_ru:"Проверяет резервные копии.",topic_signal:{backup:2},score:{total:80,category:"наблюдать",growth:1},terms:{backup:"backup"},signals:{quickstart:true},history:ratings.filter(r=>r.id===id)}));
  return {projects,days:["2026-01-14"],today:"2026-01-15",page:0,total:10};
 }
 async function render(){main.replaceChildren();return recommendView(++revision)}
@@ -35,6 +35,7 @@ window.onerror=(_m,_s,_l,_c,e)=>{out.textContent="FAIL "+String(e||_m)};
 (async()=>{
  try{
   await render();
+  assert(main.textContent.includes("Проверяет резервные копии.")&&main.textContent.includes("Сейчас по вашим отметкам · Backup tooling · +2"),"current overview and feedback");
   assert(JSON.stringify(order())===JSON.stringify(ids),"top-10 UI order");
   assert(main.textContent.includes("практическую пользу")&&main.textContent.includes("семейств"),"policy explanation");
   assert(main.querySelectorAll(".rec-actions button").length===40,"rating buttons");

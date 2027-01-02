@@ -357,9 +357,11 @@ async fn document(State(a): State<App>, Path((id, doc)): Path<(i64, i64)>) -> Ou
 
 async fn project(State(a): State<App>, Path(id): Path<i64>) -> Output {
     let p=sqlx::query_scalar::<_,Value>("SELECT (to_jsonb(p)-'current_data'-'canonical') || (p.current_data-'evidence') || jsonb_build_object('watched',w.canonical IS NOT NULL,'data',(p.current_data->'data')-'embedding') FROM projects p LEFT JOIN watchlist w USING(canonical) WHERE id=$1").bind(id).fetch_optional(&a.db).await?.ok_or(MISSING)?;
+    let mut p = p;
+    catalog::previews(&a.db, std::slice::from_mut(&mut p)).await?;
     let sources=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(s)-'raw_data'-'project_id' FROM project_sources s WHERE project_id=$1 ORDER BY fetched_at DESC LIMIT 100").bind(id).fetch_all(&a.db).await?;
     let history=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('fetched_at',fetched_at,'stars',raw_data->'data'->'stars','score',score) FROM project_snapshots JOIN project_scores USING(project_id,run_id) WHERE project_id=$1 ORDER BY fetched_at").bind(id).fetch_all(&a.db).await?;
-    let rows=sqlx::query_as::<_,(Value,Value)>("SELECT to_jsonb(s)-'input'-'fingerprint', CASE WHEN task IN ('utility','commercial') AND provider='ollama' THEN input ELSE '{}'::jsonb END FROM project_analyses s WHERE project_id=$1 ORDER BY created_at DESC,id DESC LIMIT 10").bind(id).fetch_all(&a.db).await?;
+    let rows=sqlx::query_as::<_,(Value,Value)>("SELECT to_jsonb(s)-'input'-'fingerprint', CASE WHEN task IN ('utility','commercial') AND provider='ollama' THEN input ELSE '{}'::jsonb END FROM project_analyses s WHERE project_id=$1 ORDER BY (id=$2) DESC NULLS LAST,created_at DESC,id DESC LIMIT 10").bind(id).bind(p["overview_id"].as_i64()).fetch_all(&a.db).await?;
     let docs=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'path',path,'kind',kind,'quality',quality,'size',length(body),'date',captured_at,'digest',digest)
       FROM project_documents WHERE project_id=$1 ORDER BY (kind='readme') DESC,path,captured_at DESC,id DESC LIMIT 100")
         .bind(id).fetch_all(&a.db).await?;
@@ -383,6 +385,13 @@ async fn project(State(a): State<App>, Path(id): Path<i64>) -> Output {
             };
             row["quality"] = json!(label);
             row["review_reason"] = json!(input["review"]["reason"].as_str());
+        }
+        if row["task"] == "overview_ru" {
+            row["quality"] = if row["id"] == p["overview_id"] {
+                json!("current")
+            } else {
+                json!("stale")
+            };
         }
         analyses.push(row);
     }

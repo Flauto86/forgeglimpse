@@ -60,6 +60,40 @@ pub(super) async fn summaries<'a>(
     .await
 }
 
+// Fetch only the preview text for the displayed IDs, never model inputs or README bodies.
+pub(super) async fn previews<'a>(
+    db: impl PgExecutor<'a>,
+    projects: &mut [Value],
+) -> sqlx::Result<()> {
+    let ids: Vec<_> = projects.iter().filter_map(|p| p["id"].as_i64()).collect();
+    let rows = sqlx::query_as::<_, (i64, Option<i64>, Option<String>, Option<String>, Option<String>)>(&format!(
+        "SELECT p.id,
+          a.id,a.result->>'inference',a.input->>'basis',
+          (SELECT CASE WHEN version='catalog/2' THEN result->>'hypothesis' END
+           FROM project_analyses a WHERE a.project_id=p.id AND task='utility' AND provider='ollama'
+             AND NOT EXISTS (SELECT 1 FROM local_reviews r WHERE r.project_id=p.id AND r.completed_at IS NULL)
+           ORDER BY a.id DESC LIMIT 1)
+         FROM projects p CROSS JOIN LATERAL (SELECT p.current_data->'data' d) metadata
+         LEFT JOIN project_analyses a ON a.project_id=p.id AND a.task='overview_ru'
+          AND a.version='ru/1' AND a.fingerprint={}
+         WHERE p.id=ANY($1)", crate::llm::overview::SNAPSHOT
+    ))
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    for (id, review, overview, basis, hypothesis) in rows {
+        if let Some(p) = projects.iter_mut().find(|p| p["id"] == id) {
+            p["overview_basis"] = json!(
+                basis.filter(|b| matches!(b.as_str(), "description" | "readme" | "metadata"))
+            );
+            p["overview_id"] = json!(review);
+            p["overview_ru"] = json!(overview);
+            p["hypothesis_ru"] = json!(hypothesis);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Filters {
@@ -150,6 +184,7 @@ async fn page(State(a): State<App>, Query(f): Query<Filters>) -> Output {
         .fetch_one(&mut *tx)
         .await?;
     let mut projects = summaries(&mut *tx, Some(&ids)).await?;
+    previews(&mut *tx, &mut projects).await?;
     tx.commit().await?;
     for (i, row) in projects.iter_mut().enumerate() {
         row["search_hits"] = hits[i].clone();

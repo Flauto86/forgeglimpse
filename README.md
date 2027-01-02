@@ -83,6 +83,16 @@ To customize path hints, create a local `config/path-signals.json` such as `{"st
 
 Profiles imported as JSON may include a `rules` array. For example, `[{"label":"Database backup","all":[["sqlite","postgres"],["backup"]],"none":["mock"],"adapt":false}]` requires a database term and a backup term. Use `adapt: true` for reusable components. Review the matched terms, source and license in the project view.
 
+### Reviews and daily picks in beta.11
+
+Each installation keeps its own profiles and ratings. On HTTP 429 the scanner pauses the affected host rather than immediately retrying. See Diagnostics for partial runs. Set `FORGEGLIMPSE_EXTERNAL_REVIEW=1` to skip scan-time analysis and embedding selection when another reviewer handles the queue. It does not turn off other AI tasks.
+
+Run `forgeglimpse review-ru` in the same installation to count current Russian overviews, metadata-only results, eligible pending projects and exclusions. This makes no model request. Russian cards use current snapshots only. Read the original description and verify model claims yourself.
+
+**Optional, may incur provider charges.** Only for catalogs you have verified contain public data. Assign a supported cloud model to Project analysis (OpenAI, OpenRouter, Anthropic or ChatGPT). `forgeglimpse review-ru --send-public 5` requests at most five eligible reviews, one project at a time. Sends name, source, description (1,200 characters), up to 3,200 characters of non-stale README, language and license, never profiles or ratings. Visibility flags are not proof of publicity. No local fallback. On failure the run stops; check provider usage before resuming because a response may have been billed but not saved. Rerun to skip current results, or append a project ID to start strictly after it. Use only one reviewer per installation.
+
+Daily picks keep their saved order. Shared topics in the same profile adjust future ranking by at most three points after evidence, using up to 500 latest active Interested, Already using or Not a fit marks. Review later is neutral. Clearing a mark removes its effect. No cross-installation history.
+
 ### Alternatives and architecture in beta.10
 
 Open **Alternatives** to review discovery tools and components. ForgeGlimpse indexes descriptions, topics, README files and guides in the background, then rotates public queries across enabled sources. Expand **Open source discovery and monitoring** to see gaps and retries or pause searches. Your personal profiles and watchlist are unchanged.

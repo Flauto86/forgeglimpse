@@ -94,6 +94,7 @@ impl Candidate {
 
 struct Ranked {
     row: Candidate,
+    adjusted: i64,
     evidence: (u8, i64, i64),
     turn: usize,
     family: Option<String>,
@@ -106,12 +107,14 @@ pub(super) async fn picks(
     profiles: &[crate::config::Profile],
 ) -> sqlx::Result<Vec<i64>> {
     // Preserve the existing filters and choice of a single matching profile.
+    // A rematch can remove a saved row's profile during the day. Keep its
+    // position, but never admit unmatched new rows or bypass category filters.
     // Only transfer lightweight rank metadata, never README or analysis text.
     // Bound the candidate pool to 200 rows per profile and seen/unseen tier;
     // this is a reranker of the existing retrieval, not new global retrieval.
     let candidates: Vec<Candidate> = sqlx::query_as(
         "WITH candidates AS (
-            SELECT p.id, pr.id AS profile, pr.priority, p.first_seen, p.last_seen,
+            SELECT p.id, coalesce(pr.id,'') AS profile, coalesce(pr.priority,1) AS priority, p.first_seen, p.last_seen,
                 m.total::bigint AS total, m.growth::bigint AS growth, h.last_day, today.position,
                 p.name, m.source,
                 jsonb_build_object('description',p.current_data#>'{data,description}',
@@ -122,7 +125,7 @@ pub(super) async fn picks(
                 row_number() OVER (PARTITION BY pr.id,h.last_day IS NULL
                 ORDER BY today.position NULLS LAST,h.last_day NULLS FIRST,m.total DESC,m.growth DESC NULLS LAST,p.first_seen DESC,p.id) AS pool_rank
             FROM projects p JOIN catalog_metadata m ON m.id=p.id
-            JOIN LATERAL (
+            LEFT JOIN LATERAL (
                 SELECT f.id,coalesce((f.settings->>'priority')::int,1) AS priority FROM profiles f
                 WHERE f.active AND f.id=ANY(p.matches) AND ($2='' OR f.id=$2)
                 ORDER BY priority DESC,f.id LIMIT 1
@@ -131,10 +134,10 @@ pub(super) async fn picks(
             LEFT JOIN recommendation_days today ON today.project_id=p.id AND today.day=$1 AND today.scope=$2
             LEFT JOIN (SELECT project_id,max(day) AS last_day FROM recommendation_days WHERE day<=$1 GROUP BY project_id) h ON h.project_id=p.id
             WHERE coalesce(m.category,'') NOT IN ('небезопасный','не подходит','дубликат','заброшенный')
-            AND (today.position IS NOT NULL OR e.mark IS NULL)
+            AND (today.position IS NOT NULL OR (pr.id IS NOT NULL AND e.mark IS NULL))
         ) SELECT id,profile,priority,first_seen,last_seen,total,growth,last_day,position,name,source,data,score
           FROM candidates WHERE pool_rank<=200 OR position IS NOT NULL"
-    ).bind(day).bind(scope).fetch_all(db).await?;
+    ).bind(day).bind(scope).fetch_all(&mut *db).await?;
 
     // Follow explicit parent links within the candidate pool. A cycle or
     // missing identity is not evidence; never collapse different slugs based
@@ -154,9 +157,13 @@ pub(super) async fn picks(
         }
         Some(name)
     };
+    let feedback = feedback::Feedback::load(db).await?;
     let mut ranked: Vec<_> = candidates
         .into_iter()
         .map(|row| Ranked {
+            adjusted: row
+                .total
+                .saturating_add(feedback.adjustment(&row.profile, &row.data)),
             evidence: row.evidence(profiles),
             family: family(&row),
             row,
@@ -169,7 +176,7 @@ pub(super) async fn picks(
             r.row.last_day.is_some(),
             r.row.last_day,
             Reverse(r.evidence),
-            Reverse(r.row.total),
+            Reverse(r.adjusted),
             Reverse(r.row.growth),
             Reverse(r.row.first_seen),
             r.row.id,
@@ -190,7 +197,7 @@ pub(super) async fn picks(
             r.turn,
             r.row.last_day,
             Reverse(r.evidence),
-            Reverse(r.row.total.saturating_add(i64::from(r.row.priority))),
+            Reverse(r.adjusted.saturating_add(i64::from(r.row.priority))),
             Reverse(r.row.growth),
             Reverse(r.row.first_seen),
             r.row.id,

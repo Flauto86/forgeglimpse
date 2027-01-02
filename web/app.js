@@ -248,6 +248,22 @@ function summary() {
     stat("source",t("Healthy sources","Источники без ошибок"),num(state.status.filter(s=>s.status==="ok"&&state.sources.includes(s.source)).length)+" / "+num(state.sources.length))
   );
 }
+function projectPreview(p) {
+  const original=p.data.description?.trim();
+  if(language!=="ru")return original||"No description provided.";
+  const russian=text=>{
+    if(!text||/[іїєґў]/i.test(text))return false;
+    const letters=text.match(/\p{L}/gu)?.length||0;
+    const ru=text.match(/[а-яё]/gi)?.length||0;
+    return ru>=6&&ru*2>letters;
+  };
+  if(russian(p.overview_ru))return p.overview_ru;
+  if(russian(original))return original;
+  if(russian(p.hypothesis_ru))return "Гипотеза: "+p.hypothesis_ru;
+  const kind={npm:"Пакет npm",pypi:"Пакет Python",crates:"Пакет Rust",dockerhub:"Образ Docker",
+    github:"Репозиторий GitHub",gitlab:"Репозиторий GitLab",huggingface:"Проект Hugging Face",hn:"Публикация Hacker News"};
+  return (kind[p.source]||"Проект")+". "+(original?"Назначение ещё не переведено.":"Недостаточно данных, чтобы определить назначение.");
+}
 function projectRow(p) {
   const d=p.data,growth=p.score.metrics.growth_7d;
   const check=checkbox(selected.has(p.id),t("Compare ","Сравнить ")+p.name,(on,x)=>{
@@ -256,7 +272,7 @@ function projectRow(p) {
     updateNav();
     document.querySelector("#comparison").replaceChildren(compareLink());
   });
-  const about=el("td","",projectLink(p),el("div","desc",d.description),el("div","meta",el("span","source",srcName(p.source)),d.license?"· "+d.license:null,"· "+date(p.first_seen)));
+  const about=el("td","",projectLink(p),el("div","desc",projectPreview(p)),el("div","meta",el("span","source",srcName(p.source)),d.license?"· "+d.license:null,"· "+date(p.first_seen)));
   if(p.search_hits?.length){
     const labels={
       name:t("name","название"),url:"URL",description:t("description","описание"),
@@ -635,9 +651,12 @@ async function detail(id,rev){
   queueLink.title=t("Find in queue and change priority","Найти в очереди и изменить приоритет");
   main.replaceChildren(el("div","gap",link(back,"← "+tabs[back.slice(1)])),title(p.name,el("div","flex",watch(p,true),queueLink,link(p.url,[t("Open project","Открыть проект"),icon("arrow")],"btn primary"))));
   if(language==="en")main.append(reportNote());
+  const preview=projectPreview(p);
   const overview=el("section","panel pad detail",
     el("div","row gap",el("div","flex",score(p),category(p),badge(srcName(p.source))),el("div","hint",t("Snapshot · ","Снимок · ")+date(p.last_seen))),
-    el("h2","",t("Overview","Что делает")),el("p","",d.description||t("No description provided.","Описание не найдено.")),
+    el("h2","",t("Overview","Что делает")),el("p","",preview),
+    language==="ru"&&p.overview_ru===preview?el("p","hint",({description:"По описанию",readme:"По фрагменту README",metadata:"Только по метаданным"}[p.overview_basis]||"По источнику")+" · вывод модели, не проверка запуском"):null,
+    language==="ru"&&d.description&&d.description.trim()!==preview?el("details","box",el("summary","","Оригинал описания"),el("p","",d.description)):null,
     el("div","box",facts({[t("Age in days","Возраст, дней")]:num(m.age_days),[t("Language","Язык")]:d.language,[t("License","Лицензия")]:d.license,[t("Stars","Звёзды")]:num(d.stars),[t("Last 24 hours","За 24 часа")]:delta(m.growth_1d),[t("Last 7 days","За 7 дней")]:delta(m.growth_7d),[t("Last 30 days","За 30 дней")]:delta(m.growth_30d),[t("Last commit","Последний коммит")]:date(d.last_commit_at),[t("Active contributors","Активные авторы")]:num(d.active_contributors),[t("Release","Релиз")]:d.release,[t("Release date","Дата релиза")]:date(d.last_release_at),[t("Forks","Форки")]:num(d.forks),[t("Package downloads","Загрузки пакета")]:num(d.downloads),[t("Docker pulls","Скачивания образа")]:num(d.pulls),[t("Open issues","Открытые задачи")]:num(d.issues),[t("Open PRs","Открытые PR")]:num(d.prs)})),
     el("p","box",el("strong","",t("Profiles · ","Профили · ")),profileList(p))
   );
@@ -671,11 +690,13 @@ async function detail(id,rev){
     insufficient:t("Insufficient evidence · generation skipped","Недостаточно данных · без генерации"),
     screened:t("Automated checks passed","Пройдены автоматические проверки"),
     flagged:t("Previous analysis · needs review","Прежний разбор · требует проверки"),
+    current:t("Current source snapshot · not tested","По текущим данным · без проверки запуском"),
+    stale:t("Older source snapshot","Данные проекта изменились"),
     legacy:t("Previous analysis","Прежний разбор")
   };
   if(analyses.length)main.append(panel(t("Analysis","Анализ модели"),analyses.map(a=>el("details","box",
-    el("summary","",[({utility:t("Use case","Применение"),commercial:t("Demand","Спрос")})[a.task]||a.task,qualityLabel[a.quality],reviewLabel(a.review_reason),a.quality==="insufficient"?null:a.model,date(a.created_at)].filter(Boolean).join(" · ")),
-    Object.entries(a.result).map(([k,v])=>el("p","",el("strong","",({inference:a.quality==="screened"||a.quality==="insufficient"?t("Source","Источник"):t("Inference","Вывод"),hypothesis:t("Hypothesis","Гипотеза"),unknown:t("Unknown","Неизвестно"),checks:t("Checks","Проверить")})[k]||k," · "),typeof v==="string"?v:JSON.stringify(v)))
+    el("summary","",[({overview_ru:t("Russian overview","Разбор проекта"),utility:t("Use case","Применение"),commercial:t("Demand","Спрос")})[a.task]||a.task,qualityLabel[a.quality],reviewLabel(a.review_reason),a.quality==="insufficient"?null:a.model,date(a.created_at)].filter(Boolean).join(" · ")),
+    Object.entries(a.result).map(([k,v])=>el("p","",el("strong","",({audience:t("Audience","Для кого"),application:t("Example use","Применение"),integration:t("Integration effort","Трудоёмкость внедрения"),alternatives:t("Alternatives","С чем сравнить"),risks:t("Risks and licensing","Риски и лицензия"),inference:a.quality==="screened"||a.quality==="insufficient"?t("Source","Источник"):t("Inference","Вывод"),hypothesis:t("Hypothesis","Гипотеза"),unknown:t("Unknown","Неизвестно"),checks:t("Checks","Проверить")})[k]||k," · "),typeof v==="string"?v:JSON.stringify(v)))
   ))));
   main.append(panel(t("Latest saved sources","Последние сохранённые источники"),
     el("p","hint",t("These observations can be newer than the score; they do not prove they contributed to it.","Эти наблюдения могут быть новее оценки; это не означает, что они использованы в расчёте.")),
@@ -1678,7 +1699,10 @@ function queueView(rev){
     pause.textContent=d.paused?t("Resume","Продолжить"):d.current?t("Pause after this project","Пауза после текущего проекта"):t("Pause","Пауза");
     statusBox.replaceChildren(!d.online?badge(t("Worker offline","Обработчик недоступен"),"bad"):
       d.paused?badge(d.current?t("Pausing after this project","Завершает проект перед паузой"):t("Paused","На паузе"),"warn"):
-      d.current?badge(t("Reviewing","Идёт проверка"),"good"):badge(d.pending?t("Waiting to start","Ожидание запуска"):t("Waiting for new projects","Ожидание новых проектов"),"info"));
+      d.current?badge(t("Reviewing","Идёт проверка"),"good"):
+      d.pending&&d.last_error?.includes("Ollama / chat")&&d.last_error.includes("transport")?
+        badge(t("Ollama connection error","Ошибка связи с Ollama"),"bad"):
+      badge(d.pending?t("Waiting to start","Ожидание запуска"):t("Waiting for new projects","Ожидание новых проектов"),"info"));
     if(d.online&&(sending||d.commands))statusBox.append(badge(t("Applying…","Применяем…")));
     const stat=(label,value)=>el("div","stat",el("div","meta",label),el("strong","",value));
     const progress=el("progress");
